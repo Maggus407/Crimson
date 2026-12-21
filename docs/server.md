@@ -150,6 +150,26 @@ the worker skips the abandoned command. Teardown already in progress finishes. E
 16,384 image embeddings. Messages between assistant replies share that limit.
 Images from earlier turns still count toward the context and the request body limit of 64 MiB.
 
+### Conversations on disk
+
+With `--disk-cache DIR` the server writes the live and the parked conversations to `DIR` when it gives
+up the card: on SIGTERM, `POST /unload` and `--idle-unload`. The first request that continues one of
+them reads it back instead of decoding the prompt again. Serving itself writes nothing, so a crash or
+SIGKILL loses what was not saved before. This is separate from the harness's native checkpoints.
+
+* The files contain the prompts and answers as token IDs. `DIR` is created with mode 0700 and the files
+  with 0600. Delete the files to forget the conversations. One server at a time can use a directory.
+* A file is about 13 KB per token plus 66 MB for each of up to six resume points: 1.8 GB for 132,000
+  tokens. Allow time for the write when a service manager stops the server (`TimeoutStopSec`).
+* Files belong to one server binary, one set of weight files and the options that shape the state, such
+  as `--ctx`, `--kv` and the engine's environment switches. A server with another binary or other options
+  deletes them at its start. Files it did not write are left alone. Weights are recognized by inode,
+  size, modification time and their first MiB, not by a full hash.
+* Every 64 MiB piece is checked by SHA-256 before use. A damaged file is deleted and the prompt is
+  decoded as usual.
+* It needs one sequence and speculative decoding. Conversations with images are kept too. Requests with
+  `cache_prompt: false` never read a file.
+
 ### Optional components
 
 Omit `--mmproj` to keep vision off. With `--spec 0` the server skips
@@ -240,6 +260,8 @@ most often needed:
 | `--park N` | keep up to N conversations in host memory alongside the resident conversations (0–64, default 3). Set to 0 to disable parking. |
 | `--park-budget GIB` | shared budget for parked token IDs, checkpoints and packed caches (1–1024 GiB, default 4). Tiered host planes are separate. |
 | `--host-cache-budget GIB` | optional limit on host KV and checkpoint buffers (1–1024 GiB), including resident and parked planes, packed caches, spares and temporary overlap. The Vulkan heap reserve still applies. |
+| `--disk-cache DIR` | keep conversations in `DIR` when the card is given up and read them back after a restart. Off by default. [Details](#conversations-on-disk) |
+| `--disk-cache-gib N` | the most `DIR` may hold (1–4096 GiB, default 40). The conversation used longest ago goes first |
 | `--idle-unload SECONDS` | free the card after this long without a request. Zero disables idle unload. |
 | `--unload-timeout SECONDS` | Return HTTP 504 after this wait. Zero or omitted waits indefinitely. |
 | `--reasoning-budget N` | Default thinking limit. Zero ends thinking immediately and -1 disables the default. |

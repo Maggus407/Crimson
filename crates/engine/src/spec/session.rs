@@ -1,8 +1,10 @@
 //! What the decoder holds between requests: the live sequence, its checkpoints, parked sequences.
 
 use super::*;
+mod disk;
 mod reservations;
 mod snapshot;
+pub use disk::{Stored, identity};
 pub(super) use reservations::checkpoint_ahead;
 use reservations::replaced;
 

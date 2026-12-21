@@ -55,6 +55,9 @@ Model and endpoint
   --host-cache-budget GIB  cap all host KV and checkpoint buffers, including resident and spare
                        planes, 1 to 1024 GiB. By default only heap headroom limits these buffers.
                        Model pages, token IDs and other process memory are separate.
+  --disk-cache DIR     keep conversations in DIR when the card is given up (exit, unload) and read them
+                       back after a restart instead of decoding them again. Contains prompt data
+  --disk-cache-gib N   the most DIR may hold, oldest use goes first (40)
   --preload            load the model into VRAM at start instead of with the first chat request
   --offline            refuse to listen on anything but a numeric loopback address. Inference works as
                        usual. The server never connects to another machine, with or without this
@@ -112,8 +115,10 @@ The model is opened at start and loaded into VRAM by the first chat request (--p
 ";
 
 /// Options that take a value.
-const VALUES: [&str; 37] = [
+const VALUES: [&str; 39] = [
     "--confirm-context",
+    "--disk-cache",
+    "--disk-cache-gib",
     "--heap-snapshot",
     "--spill-order",
     "--vram-cap-mib",

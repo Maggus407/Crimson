@@ -171,7 +171,7 @@ impl<'w> Run<'w> {
         };
         let track = req.think_budget.clone().map(Track::new);
         let n = req.max_tokens;
-        let checkpoint = match snapshot::restore(shop, &req) {
+        let checkpoint = match snapshot::restore_any(shop, &req, &rows) {
             Ok(status) => status,
             Err(e) => return Start::fatal(sink, failure(e)),
         };

@@ -19,6 +19,7 @@ mod marks;
 mod options;
 pub mod placement;
 pub use options::Options;
+pub(crate) mod disk;
 mod held;
 mod jobs;
 mod request;
@@ -330,6 +331,9 @@ fn session(
             promoted_last: [0; 2],
         };
         result = jobs::serve_jobs(&mut shop, rx, next, opt.idle);
+        if let (Ok(()), Some(d)) = (&result, &opt.disk) {
+            result = disk::save(d, &mut dec, &mut sess);
+        }
     }
     sess.destroy(&mut dec);
     if let Some(t) = tower {

@@ -3,6 +3,11 @@
 Measurements and the history of every subsystem are in `TODO.md` and `TODO-history.md`; this file lists
 what changes for someone who uses the engine.
 
+## Unreleased
+
+- `--disk-cache DIR` keeps conversations across server restarts and unloads. The files contain prompt
+  data. Off by default. See [conversations on disk](docs/server.md#conversations-on-disk).
+
 ## 0.2.0 (2026-12-17)
 
 - The project is now Crimson. Use `crimson agent`, `crimson info` and

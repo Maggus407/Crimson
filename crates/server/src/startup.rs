@@ -159,6 +159,7 @@ fn start_app(
         }
         app.config["native_checkpoint"] = serde_json::json!(opt.snapshot.is_some());
     }
+    opt.disk = flags.disk(&opt, &w);
     if shutdown.load(Ordering::Acquire) {
         return None;
     }

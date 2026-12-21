@@ -158,6 +158,40 @@ impl Flags<'_> {
                 << 30;
         }
     }
+    /// `--disk-cache`: a directory that cannot be used is reported, not fatal.
+    pub fn disk(&self, opt: &Options, w: &model::Weights) -> Option<engine_worker::disk::Disk> {
+        use engine_worker::disk;
+        let dir = self.arg("--disk-cache")?;
+        let gib = (self.parsed("--disk-cache-gib", "40").parse::<u64>().ok())
+            .filter(|g| (1..=4096).contains(g))
+            .unwrap_or_else(|| die("--disk-cache-gib: GiB, 1 to 4096".into()));
+        if !disk::supported(opt) {
+            eprintln!("engine: disk cache: off, needs one sequence and speculation");
+            return None;
+        }
+        // What shapes the state. The image options are part of an image's own identity.
+        let mut settings = String::new();
+        for k in [
+            "--ctx",
+            "--kv",
+            "--prefill",
+            "--spec",
+            "--device",
+            "--host-expert-layers",
+        ] {
+            settings += &format!("{k}={:?};", self.arg(k));
+        }
+        settings += &disk::switches(std::env::vars_os());
+        let open = || {
+            if let Some(p) = self.arg("--mmproj") {
+                settings += &disk::file_identity(p.as_ref())?;
+            }
+            disk::Disk::open(dir.into(), gib << 30, disk::key(w, &settings)?)
+        };
+        open()
+            .inspect_err(|e| eprintln!("engine: disk cache: off, {e}"))
+            .ok()
+    }
     pub fn resources(&self, opt: &mut Options) -> u64 {
         self.parking(opt);
         let resident = engine::decode::resident_host_bytes(opt.ctx, opt.hot, opt.kv_q8, opt.seqs);

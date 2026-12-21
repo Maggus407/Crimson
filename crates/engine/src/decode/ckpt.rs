@@ -2,6 +2,7 @@
 
 use super::*;
 mod ahead;
+mod disk;
 mod park;
 pub(super) use ahead::Saved;
 mod snapshot;
