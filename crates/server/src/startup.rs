@@ -1,3 +1,5 @@
+#[cfg(feature = "multi-gpu")]
+mod multi;
 mod options;
 use options::Flags;
 mod report;
@@ -82,6 +84,8 @@ fn start_app(
     let arg = |k: &str| flags.arg(k);
     let flag = |k: &str| flags.flag(k);
     let addr = flags.address();
+    #[cfg(feature = "multi-gpu")]
+    let split = multi::parse(&flags, checkpoint.is_some()).unwrap_or_else(|e| die(e));
     let (w, mut opt, mtp) = profile::select(
         arg("--model"),
         arg("--ngram"),
@@ -115,9 +119,26 @@ fn start_app(
         App::new(&w.model, opt.ctx as usize, tx, loaded.clone()).unwrap_or_else(|e| die(e));
     flags.tokenizer(&mut opt, &mut app, &spec);
     flags.sampling(&mut app);
+    #[cfg(feature = "multi-gpu")]
+    let split = split.map(|config| {
+        let mut cfg = config.resolve(&w, &opt).unwrap_or_else(|e| die(e));
+        if let Some(speeds) = &cfg.speeds
+            && (!flag("--print-config") || flag("--print-plan"))
+        {
+            cfg.plan.fit(&w, speeds).unwrap_or_else(|e| die(e));
+        }
+        cfg
+    });
     let (n, shortlist) = (spec.n, spec.shortlist);
     app.vision = vision;
     let special = app.tok.special_ids();
+    #[cfg(feature = "multi-gpu")]
+    if let Some(config) = &split
+        && flag("--print-plan")
+    {
+        config.probe(&w).unwrap_or_else(|e| die(e));
+        return None;
+    }
     if flag("--print-plan") {
         engine_worker::placement::print(&w, &opt, &special, arg("--heap-snapshot"))
             .unwrap_or_else(|e| die(e));
@@ -144,6 +165,11 @@ fn start_app(
         effective,
         mtp,
     };
+    #[cfg(feature = "multi-gpu")]
+    if let Some(config) = &split {
+        app.config["parallel"] = config.describe();
+        app.config["parallel"]["preview"] = serde_json::json!(flag("--print-config"));
+    }
     if !report.configure(&flags, &addr, &w, &opt, &mut app) {
         return None;
     }
@@ -161,6 +187,17 @@ fn start_app(
     }
     if shutdown.load(Ordering::Acquire) {
         return None;
+    }
+    #[cfg(feature = "multi-gpu")]
+    if let Some(config) = split {
+        config.probe(&w).unwrap_or_else(|e| die(e));
+        let stopped = app.stopped.clone();
+        let eog = app.eog.clone();
+        let worker = std::thread::Builder::new()
+            .name("parallel-engine".into())
+            .spawn(move || engine_worker::multi::run(rx, w, config, eog, opt, loaded, stopped))
+            .unwrap_or_else(|e| die(format!("cannot start multi-GPU worker: {e}")));
+        return Some((addr, Arc::new(app), worker));
     }
     gpu::validate_device().unwrap_or_else(|e| die(e.to_string()));
     let stopped = app.stopped.clone();

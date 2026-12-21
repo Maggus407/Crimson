@@ -16,6 +16,8 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 mod marks;
+#[cfg(feature = "multi-gpu")]
+pub(crate) mod multi;
 mod options;
 pub mod placement;
 pub use options::Options;

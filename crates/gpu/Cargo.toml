@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+multi-gpu = []
 # For CPU-quota-limited hosts. The normal XTX build keeps the polling loop.
 blocking-wait = []
 transfer-profile = []

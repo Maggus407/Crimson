@@ -118,41 +118,8 @@ pub struct Gpu {
     _single_thread: PhantomData<*const ()>,
 }
 
-/// Host-side time of every [`Gpu::run`] (and so of [`Gpu::once`]) since the device was opened
-/// (TODO B4). Cumulative: callers take the difference of two readings.
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub struct HostClock {
-    /// Submissions.
-    pub runs: u64,
-    /// Fence creation, `vkQueueSubmit` and fence destruction.
-    pub submit_s: f64,
-    /// Spinning on the fence: the GPU's execution as the host sees it, plus the wake-up.
-    pub wait_s: f64,
-    /// Reading the timestamps back after a timed or spanned run (profiling only).
-    pub stamps_s: f64,
-}
-
-impl std::ops::Sub for HostClock {
-    type Output = HostClock;
-    fn sub(self, o: HostClock) -> HostClock {
-        HostClock {
-            runs: self.runs - o.runs,
-            submit_s: self.submit_s - o.submit_s,
-            wait_s: self.wait_s - o.wait_s,
-            stamps_s: self.stamps_s - o.stamps_s,
-        }
-    }
-}
-
-impl std::ops::AddAssign for HostClock {
-    fn add_assign(&mut self, o: HostClock) {
-        self.runs += o.runs;
-        self.submit_s += o.submit_s;
-        self.wait_s += o.wait_s;
-        self.stamps_s += o.stamps_s;
-    }
-}
-
+mod clock;
+pub use clock::HostClock;
 /// Vulkan handles have explicit destruction. Until Gpu owns them, unwind
 /// partial initialization in reverse order on every error path.
 struct Rollback<F: FnOnce()>(Option<F>);
@@ -172,6 +139,16 @@ impl<F: FnOnce()> Drop for Rollback<F> {
 impl Gpu {
     /// Opens the RDNA3 card (developed on the RX 7900 XTX) with a compute-only queue.
     pub fn new() -> Result<Gpu> {
+        Self::open_device(None)
+    }
+
+    /// Select within this enumeration only. Does not mutate the process selector.
+    #[cfg(feature = "multi-gpu")]
+    pub fn open_uuid(uuid: [u8; 16]) -> Result<Gpu> {
+        Self::open_device(Some(uuid))
+    }
+
+    fn open_device(uuid: Option<[u8; 16]>) -> Result<Gpu> {
         check_lost()?;
         unsafe {
             let entry = ash::Entry::load().map_err(|e| Error::Loader(e.to_string()))?;
@@ -185,7 +162,7 @@ impl Gpu {
                 )
                 .ctx("vkCreateInstance")?;
             let undo_instance = Rollback(Some(|| instance.destroy_instance(None)));
-            let pdev = pick::choose(&instance)?;
+            let pdev = pick::choose(&instance, uuid)?;
             let mut driver = vk::PhysicalDeviceDriverProperties::default();
             let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
             instance.get_physical_device_properties2(pdev, &mut properties);

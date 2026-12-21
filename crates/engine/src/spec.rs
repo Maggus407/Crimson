@@ -103,7 +103,7 @@ pub fn shortlist_ids(special: &[u32], requested: usize) -> Vec<u32> {
 /// `p` for the token that follows `seq` and then `more`, with the draw `rnd`: `hist` = their last
 /// `p.n_hist` tokens. With neutral penalties the history stays empty (llama.cpp leaves the penalties
 /// sampler out then).
-fn with_hist(mut p: SampleParams, rnd: f64, seq: &[u32], more: &[u32]) -> SampleParams {
+pub(crate) fn with_hist(mut p: SampleParams, rnd: f64, seq: &[u32], more: &[u32]) -> SampleParams {
     p.rnd = rnd;
     let want = if p.penalties_on() {
         p.n_hist as usize

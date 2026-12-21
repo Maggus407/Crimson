@@ -1,7 +1,14 @@
 //! The server's command line: usage text, `--help` / `--version`, and the check that every argument
 //! is one the server knows. The values themselves are read in `main`.
 
-pub const USAGE: &str = "\
+#[cfg(feature = "multi-gpu")]
+pub const USAGE: &str = usage!(
+    "\nExperimental multi-gpu build: --devices UUID,UUID[,UUID...] --parallel-mode layer|pipeline|handoff|replica --spec 0 --park 0\n  [--layer-cut auto|END[,END...]] [--device-speeds W,W,...] [--gpu-transport host|auto] [--device-caps-mib MIB,MIB,...]\n"
+);
+#[cfg(not(feature = "multi-gpu"))]
+pub const USAGE: &str = usage!("");
+macro_rules! usage {
+    ($extra:literal)=>{concat!("\
 crimson server: Qwen4-35B-A3B (UD-IQ4_XS) on a Radeon RX 7900 XTX behind an OpenAI-compatible endpoint
 
   crimson server [--model FILE|DIR] [--host 127.0.0.1] [--port 8090] [--ctx 131072] [--seqs 1] [--kv-hot N]
@@ -109,10 +116,24 @@ Environment
                        Auto tries 8192, then 4096 on RX 7900 XTX with 2048-token f16 chunks.
 
 The model is opened at start and loaded into VRAM by the first chat request (--preload: at start).
-";
+",$extra)};
+}
+use usage;
 
 /// Options that take a value.
-const VALUES: [&str; 37] = [
+const VALUES: &[&str] = &[
+    #[cfg(feature = "multi-gpu")]
+    "--devices",
+    #[cfg(feature = "multi-gpu")]
+    "--parallel-mode",
+    #[cfg(feature = "multi-gpu")]
+    "--layer-cut",
+    #[cfg(feature = "multi-gpu")]
+    "--device-speeds",
+    #[cfg(feature = "multi-gpu")]
+    "--device-caps-mib",
+    #[cfg(feature = "multi-gpu")]
+    "--gpu-transport",
     "--confirm-context",
     "--heap-snapshot",
     "--spill-order",

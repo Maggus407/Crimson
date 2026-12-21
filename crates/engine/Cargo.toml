@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+multi-gpu = ["gpu/multi-gpu"]
 # Exclusive diagnostic only. No listener or agent action.
 probe4 = []
 # Record selected matrix pipelines in the standalone column diagnostic.
@@ -28,6 +29,10 @@ causal-prefill = []
 [[example]]
 name = "lq3_trace"
 required-features = ["qsa-trace"]
+
+[[example]]
+name = "multi"
+required-features = ["multi-gpu"]
 
 [dependencies]
 stdio = { path = "../stdio" }

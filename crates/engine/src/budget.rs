@@ -326,7 +326,12 @@ impl Cost {
             .ok_or("device size overflow".into())
     }
 
-    fn price(&self, p: Plan, layers: Vec<usize>, s: &Snapshot) -> Result<Admission, String> {
+    pub(crate) fn price(
+        &self,
+        p: Plan,
+        layers: Vec<usize>,
+        s: &Snapshot,
+    ) -> Result<Admission, String> {
         let shared = s.indices[0] == s.indices[1];
         let bar = p.bytes(Heap::Bar) + self.bar;
         let reserve = self.device_reserve(shared)?;

@@ -155,7 +155,7 @@ fn found(all: &[DeviceInfo]) -> String {
 
 /// Validate the same selector as Gpu::new without creating a logical device or allocating VRAM.
 pub fn validate_device() -> Result<()> {
-    with_instance(|instance| unsafe { choose(instance).map(|_| ()) })
+    with_instance(|instance| unsafe { choose(instance, None).map(|_| ()) })
 }
 
 fn resolve(infos: &[DeviceInfo], selector: Option<&str>) -> Result<usize> {
@@ -184,10 +184,37 @@ fn resolve(infos: &[DeviceInfo], selector: Option<&str>) -> Result<usize> {
 ///
 /// # Safety
 /// `instance` must be a live instance.
-pub(crate) unsafe fn choose(instance: &ash::Instance) -> Result<vk::PhysicalDevice> {
+pub(crate) unsafe fn choose(
+    instance: &ash::Instance,
+    uuid: Option<[u8; 16]>,
+) -> Result<vk::PhysicalDevice> {
     let all = unsafe { list(instance)? };
     let infos: Vec<DeviceInfo> = all.iter().map(|(_, i)| i.clone()).collect();
-    let pick = resolve(&infos, selector().as_deref())?;
+    let pick = if let Some(uuid) = uuid {
+        if selector().is_some() {
+            return Err(Error::NoDevice("conflicting device selectors".into()));
+        }
+        let mut matches = Vec::new();
+        for (i, (pd, _)) in all.iter().enumerate() {
+            let mut ids = vk::PhysicalDeviceIDProperties::default();
+            let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
+            unsafe { instance.get_physical_device_properties2(*pd, &mut props) };
+            if props.properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+                && props.properties.vendor_id == 0x1002
+                && ids.device_uuid == uuid
+            {
+                matches.push(i);
+            }
+        }
+        let [i] = matches.as_slice() else {
+            return Err(Error::Missing(
+                "expected one discrete AMD GPU for UUID".into(),
+            ));
+        };
+        *i
+    } else {
+        resolve(&infos, selector().as_deref())?
+    };
     if !infos[pick].rdna3 {
         eprintln!(
             "crimson: opening {}: not an RDNA3 card on RADV, unverified",

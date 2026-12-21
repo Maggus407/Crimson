@@ -21,6 +21,8 @@ use gguf::GgmlType;
 use gpu::{Arena, Args, Buffer, Commands, Gpu, Heap, Kernel, Recorder, Result, kernels};
 use std::collections::HashMap;
 
+#[cfg(feature = "multi-gpu")]
+pub mod multi;
 mod prefill;
 pub use prefill::{BATCH_MAX, PF_MAX, PrefillFormat, PrefillPlan};
 pub use prefill::{pf_batch, pf_max, prefill_format, set_prefill_format};
@@ -34,6 +36,7 @@ mod scratch;
 mod seat;
 mod side;
 pub use ckpt::*;
+pub(crate) use config::compact_prefill;
 pub use config::seq_room;
 pub use side::SideLease;
 mod build;
@@ -55,10 +58,6 @@ pub use pair::DraftAsk;
 mod shortlist;
 use shortlist::DraftRows;
 pub(crate) use shortlist::direct_draft;
-
-pub(crate) fn compact_prefill() -> bool {
-    cfg!(feature = "kv-sweep") && std::env::var("PF_XTX_COMPACT").as_deref() == Ok("1")
-}
 mod split;
 pub use split::STEP_SEQ_B;
 mod step;
@@ -74,10 +73,6 @@ mod layout;
 pub use layout::*;
 /// A recorded step: commands, kernel-family sections, and the residual buffer that ends up holding h_nextn.
 type Recorded<'g> = (Commands<'g>, Vec<(&'static str, usize)>, u64);
-
-pub fn is_attn(il: usize) -> bool {
-    il % 4 == 3
-}
 
 enum Mixer {
     Gdn(GdnW, u64),
@@ -175,6 +170,8 @@ pub struct Decoder<'g> {
     gpu: &'g Gpu,
     k: Kernels,
     layers: Vec<Layer>,
+    #[cfg(feature = "multi-gpu")]
+    stage: Option<multi::Stage>,
     head: HeadW,
     ple: PleW,
     s: Scratch,
@@ -359,6 +356,10 @@ impl<'g> Decoder<'g> {
         self.seats_free();
         self.elog_destroy();
         self.free_debug_buffers();
+        #[cfg(feature = "multi-gpu")]
+        if let Some(stage) = self.stage.take() {
+            g.free(stage.host);
+        }
         g.free(self.step);
         if let Some(b) = self.mpos.take() {
             g.free(b);

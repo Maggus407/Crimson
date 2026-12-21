@@ -31,6 +31,35 @@ impl<'g> Decoder<'g> {
         vision: bool,
         seqs: usize,
     ) -> Result<Decoder<'g>> {
+        Self::with_layers(
+            gpu,
+            w,
+            ctx,
+            eps,
+            rope_base,
+            timed,
+            kv_q8,
+            hot,
+            vision,
+            seqs,
+            0..N_LAYER,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_layers(
+        gpu: &'g Gpu,
+        w: &DeviceWeights,
+        ctx: u32,
+        eps: f32,
+        rope_base: f32,
+        timed: bool,
+        kv_q8: bool,
+        hot: u32,
+        vision: bool,
+        seqs: usize,
+        span: std::ops::Range<usize>,
+    ) -> Result<Decoder<'g>> {
         check_layout(ctx, hot, kv_q8, seqs)?;
         let free = |b| gpu.free(b);
         let arena = |size| {
@@ -128,7 +157,7 @@ impl<'g> Decoder<'g> {
             Ok(c)
         };
         let mut layers = Vec::with_capacity(N_LAYER);
-        for il in 0..N_LAYER {
+        for il in span.clone() {
             let mixer = if is_attn(il) {
                 Mixer::Attn(AttnW::from_weights(w, il), cache(&mut caches)?)
             } else {
@@ -197,7 +226,11 @@ impl<'g> Decoder<'g> {
             });
         }
         let ple_store = wscratch.alloc(STORE_BYTES)?.addr;
+        #[cfg(feature = "multi-gpu")]
+        let stage = multi::Stage::new(gpu, span)?;
         let d = Decoder {
+            #[cfg(feature = "multi-gpu")]
+            stage,
             mpos: mpos.map(Pending::commit),
             mpos_tail: (0, 0),
             gpu,

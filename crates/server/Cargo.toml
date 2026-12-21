@@ -36,6 +36,7 @@ ureq = { version = "3", features = ["json"] }
 workspace = true
 
 [features]
+multi-gpu = ["engine/multi-gpu"]
 probe4 = ["engine/probe4"]
 transfer-profile = ["gpu/transfer-profile"]
 decision = ["dep:decision"]
