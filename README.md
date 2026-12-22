@@ -88,30 +88,6 @@ records at both depths. Two answers used outdated values.
 [Vision results](docs/benchmarks.md#vision) ·
 [Other Radeon cards (experimental)](docs/setup.md#smaller-rdna3-cards)
 
-## Harness
-
-The built-in coding harness is **experimental and optional**. Run `crimson` in your project
-folder to open the terminal and start or reuse the local engine.
-
-**Prefer another harness?** Run `crimson server` to start the engine on its own. Connect
-your client to `http://127.0.0.1:8090` using the [OpenAI or Anthropic API](docs/server.md).
-The default model ID is `amd-engine`.
-
-Linux servers can optionally [save conversations on disk](docs/server.md#conversations-on-disk)
-across unloads and restarts. Add `--disk-cache DIR` to enable it. Use a private local
-directory because token IDs and decoder state can reveal conversation contents.
-
-<p align="center">
-  <a href="docs/harness/images/crimson-terminal-en.svg"><img src="docs/harness/images/crimson-terminal-en.svg" width="100%" alt="Completed conversation with a collapsed code block, an unverified result and the follow-up answer"></a>
-</p>
-
-- **Follow long answers.** Keep the task in view as code streams, queue a follow-up and keep typing your next draft.
-- **Work with files.** Start in an empty folder to save new files automatically. Existing projects open read-only. Choose isolated edits to review a diff before applying changes.
-- **Check the work.** Inspect tool calls and results with `Ctrl+O`. The terminal marks output as unverified when no check has run.
-- **Resume a session.** Return to a saved conversation or branch it to try a different approach.
-
-[Terminal shortcuts](docs/cli-tui.md) · [Coding guide and permissions](docs/harness/README.md)
-
 ## Download
 
 1. Get the [Linux x86-64 release](https://github.com/Maggus407/Crimson/releases).
