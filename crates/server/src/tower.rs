@@ -27,6 +27,7 @@ const CACHE_BYTES: usize = 512 << 20;
 pub type Rows = Arc<Vec<f32>>;
 
 pub struct Tower {
+    pub(crate) identity: Option<([u8; 32], u64)>,
     vit: Vit,
     /// (content id, rows), least recently used first.
     cache: Vec<(u64, Rows)>,
@@ -34,7 +35,12 @@ pub struct Tower {
 
 impl Tower {
     /// Loads the tower; the decoder's prefill scratch must be allocated and large enough for an image.
-    pub fn load(g: &Gpu, dec: &Decoder, opt: &VisionOptions) -> Result<Tower, Failure> {
+    pub fn load(
+        g: &Gpu,
+        dec: &Decoder,
+        opt: &VisionOptions,
+        identify: bool,
+    ) -> Result<Tower, Failure> {
         let t = Instant::now();
         let m = model::gguf::Model::open(&opt.mmproj).map_err(|e| {
             Failure::Unavailable(format!("cannot open {}: {e}", opt.mmproj.display()))
@@ -70,7 +76,23 @@ impl Tower {
             vit.scratch_bytes() >> 20,
             have >> 20
         );
+        let identity = identify.then(|| {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new().chain_update(b"Crimson/mmproj/v3");
+            for f in &m.files {
+                h.update((f.mmap.len() as u64).to_le_bytes());
+                h.update(Sha256::digest(&f.mmap[..]));
+            }
+            (h.finalize().into(), on_card)
+        });
+        #[cfg(target_os = "linux")]
+        let identity = identity.filter(|_| {
+            m.files
+                .iter()
+                .all(|f| f.mapping_guard().is_ok_and(|g| g.unchanged()))
+        });
         Ok(Tower {
+            identity,
             vit,
             cache: Vec::new(),
         })

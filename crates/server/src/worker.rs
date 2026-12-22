@@ -158,6 +158,7 @@ pub struct GenStats {
 /// Where a request's prompt started and what keeping the sessions cost it (TODO DC2).
 #[derive(Default, Clone, Debug)]
 pub struct SessionTimes {
+    pub disk_cache: Option<serde_json::Value>,
     pub h20: Option<serde_json::Value>,
     pub checkpoint: Option<serde_json::Value>,
     pub pair_rounds: usize,
@@ -265,4 +266,11 @@ impl Command {
             let _ = done.send(());
         }
     }
+}
+
+/// Private, explicit test builds only. Normal workers never capture plaintext.
+pub(crate) fn capture_logits(req: &GenRequest) -> bool {
+    cfg!(all(feature = "disk-validation", target_os = "linux"))
+        && req.cache_prompt
+        && std::env::var_os("CRIMSON_VALIDATION_DIR").is_some()
 }

@@ -97,6 +97,10 @@ folder to open the terminal and start or reuse the local engine.
 your client to `http://127.0.0.1:8090` using the [OpenAI or Anthropic API](docs/server.md).
 The default model ID is `amd-engine`.
 
+Linux servers can optionally [save conversations on disk](docs/server.md#conversations-on-disk)
+across unloads and restarts. Add `--disk-cache DIR` to enable it. Use a private local
+directory because token IDs and decoder state can reveal conversation contents.
+
 <p align="center">
   <a href="docs/harness/images/crimson-terminal-en.svg"><img src="docs/harness/images/crimson-terminal-en.svg" width="100%" alt="Completed conversation with a collapsed code block, an unverified result and the follow-up answer"></a>
 </p>

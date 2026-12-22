@@ -117,6 +117,16 @@ impl Decoder<'_> {
     /// buffers and only when doing so can make this allocation fit.
     pub(super) fn cache_room(&mut self, need: u64, keep: u64, using_spare: bool) -> Result<()> {
         let free = self.gpu.budget(Heap::Host)?.free();
+        self.cache_room_in(need, keep, using_spare, free)
+    }
+
+    pub(super) fn cache_room_in(
+        &mut self,
+        need: u64,
+        keep: u64,
+        using_spare: bool,
+        free: u64,
+    ) -> Result<()> {
         let short = need
             .saturating_sub(self.host_cache.available())
             .max(need.saturating_add(keep).saturating_sub(free));

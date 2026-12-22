@@ -184,12 +184,33 @@ impl Flags<'_> {
                 << 30;
         }
     }
-    pub fn resources(&self, opt: &mut Options) -> u64 {
+    pub fn disk(
+        &self,
+        opt: &Options,
+        w: &model::Weights,
+        config: &serde_json::Value,
+    ) -> Option<engine_worker::disk::Disk> {
+        use engine_worker::disk::Disk;
+        let dir = self.arg("--disk-cache")?;
+        if !opt.disk_requested {
+            return None;
+        }
+        // Checked by args::check even for print-only commands.
+        let gib = self.parsed("--disk-cache-gib", "40").parse::<u64>().ok()?;
+        Disk::open(dir.into(), gib << 30, w, config)
+            .inspect_err(|e| eprintln!("engine: disk cache: off, {e}"))
+            .ok()
+    }
+    pub fn cache_limits(&self, opt: &mut Options) -> u64 {
         self.parking(opt);
         let resident = engine::decode::resident_host_bytes(opt.ctx, opt.hot, opt.kv_q8, opt.seqs);
         opt.host_cache_budget = self
             .arg("--host-cache-budget")
             .map(|gib| args::host_cache_budget(&gib, resident).unwrap_or_else(|e| die(e)));
+        resident
+    }
+    pub fn resources(&self, opt: &mut Options) -> u64 {
+        let resident = self.cache_limits(opt);
         opt.preload = self.flag("--preload");
         opt.round_log = self.arg("--round-log").map(std::path::PathBuf::from);
         opt.token_log =

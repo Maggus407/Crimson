@@ -20,7 +20,7 @@ pub(crate) struct Snapshot {
 // Use a fixed partition independent of CPU count. Bind every mapped byte
 // (including a replacement PLE table) without relying on names or mtimes.
 // This private cache key is separate from the published whole-file hashes.
-fn fingerprint(bytes: &[u8], workers: usize) -> io::Result<[u8; 32]> {
+pub(super) fn fingerprint(bytes: &[u8], workers: usize) -> io::Result<[u8; 32]> {
     let mut hash = Sha256::new().chain_update((bytes.len() as u64).to_le_bytes());
     let parts: Vec<_> = bytes.chunks(bytes.len().div_ceil(16).max(1)).collect();
     for batch in parts.chunks(workers) {
@@ -145,7 +145,22 @@ impl Snapshot {
     }
 }
 
-pub(super) fn restore(shop: &mut Shop<'_, '_, '_>, req: &GenRequest) -> gpu::Result<Option<Value>> {
+/// What a file can give back before the prompt is decoded: a conversation of an earlier process
+/// (`--disk-cache`), then the harness's own checkpoint.
+pub(super) fn restore_any(
+    shop: &mut Shop<'_, '_, '_>,
+    req: &GenRequest,
+    rows: &[crate::tower::Rows],
+) -> gpu::Result<(Option<Value>, Option<Value>)> {
+    #[cfg(all(feature = "disk-validation", target_os = "linux"))]
+    if crate::worker::capture_logits(req) {
+        super::run::validation::before(shop)?;
+    }
+    let disk = super::disk::restore(shop, req, rows)?;
+    Ok((restore(shop, req)?, disk))
+}
+
+fn restore(shop: &mut Shop<'_, '_, '_>, req: &GenRequest) -> gpu::Result<Option<Value>> {
     if !req.checkpoint || !req.cache_prompt || !req.images.is_empty() {
         return Ok(None);
     }

@@ -204,6 +204,24 @@ def kernel(out, start):
 
 
 def watch(proc, out, dev, start, deadline, initial_swap):
+    yield from _monitor(proc, out, dev, start, deadline, initial_swap, RESERVE)
+
+
+def watch_resident(proc, out, dev, start, deadline, initial_swap, plan):
+    """Short, fully resident server. Long-context workers always use watch()."""
+    require(
+        plan["fits"]
+        and plan["ctx"] <= 131072
+        and not plan["layers"]
+        and plan["hot"] == plan["ctx"]
+        and not plan["weights"]["host"],
+        "requires a resident short-context plan",
+    )
+    keep = max(256 * MIB, plan["buffers"]["device_keep"])
+    yield from _monitor(proc, out, dev, start, deadline, initial_swap, keep)
+
+
+def _monitor(proc, out, dev, start, deadline, initial_swap, keep):
     (hw,) = [p for p in (dev / "hwmon").iterdir() if read(p / "name") == "amdgpu"]
     total = int(read(dev / "mem_info_vram_total"))
     resets = read(dev / "gpu_reset_counter")
@@ -246,7 +264,7 @@ def watch(proc, out, dev, start, deadline, initial_swap):
                 row["power_dpm_force_performance_level"] == "auto", "clock mode changed"
             )
             require(
-                total - int(row["mem_info_vram_used"]) >= RESERVE,
+                total - int(row["mem_info_vram_used"]) >= keep,
                 "VRAM reserve breached",
             )
             require(

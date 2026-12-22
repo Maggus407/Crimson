@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 pub type Shared = Arc<Mutex<Option<Resources>>>;
 
 pub struct Resources {
-    plan: Value,
+    pub(super) plan: Value,
     used: Box<dyn Fn() -> Option<u64> + Send + Sync>,
     initial: Option<(u64, u64)>,
 }

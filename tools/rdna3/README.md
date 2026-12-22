@@ -1,5 +1,44 @@
 # Voluntary hardware checks
 
+## Local disk-cache check
+
+Run `./crimson-hardware-validation.sh` from the repository root for help and
+a dependency check. This leaves the GPU idle. The Linux RADV test needs Python
+3.11+, a current Vulkan SDK, the two stock shards and the instrumented build
+below. It generates synthetic text, binds only to loopback and writes private
+local results. Use the existing exclusive GPU lock for that host. Choose the
+physical model, Vulkan index and matching DRM path explicitly.
+
+```sh
+cargo build --locked --release -p server --bin crimson-server --features disk-validation,gpu/blocking-wait
+SERVER=target/release/crimson-server
+./crimson-hardware-validation.sh check --server "$SERVER" --model "$AMD_ENGINE_MODEL"
+./crimson-hardware-validation.sh short --mode quick --allow-gpu \
+  --physical rx7900xtx --index "$DEVICE" --drm "/sys/class/drm/$CARD/device" \
+  --lock "$GPU_LOCK" --model "$AMD_ENGINE_MODEL" --server "$SERVER" --out "$NEW_RUN"
+```
+
+The short test takes a snapshot, checks admission, then tests a native
+16,384-token Q8 chat, unload and reload on the selected board when possible.
+It checks the actual checkpoint, full first logits and output IDs. A capacity
+refusal stays separate from a restore. Use an empty, new run directory. Keep
+its contents private. The only candidate for manual sharing is the locally
+generated `preview.json`. Inspect it first. It permits a normalized card name,
+numeric driver version, measured heap values, build digest, profile, case ID
+and a fixed result reason. The wrapper never sends it.
+
+```sh
+./crimson-hardware-validation.sh preview --server "$SERVER" --out "$NEW_RUN"
+./crimson-hardware-validation.sh import --file reviewed.json --out "$REPLAY"
+"$SERVER" --model "$AMD_ENGINE_MODEL" --offline --ctx 16384 --kv q8 --seqs 1 \
+  --spec 2 --print-plan --heap-snapshot "$REPLAY/snapshot-v1.json"
+```
+
+Import accepts the strictly bounded versioned schema and saves only a snapshot
+for planning. The separate `matrix` command requires an explicit physical
+target, mode, phase and the same GPU consent. See the [PR25 procedure](pr25.md)
+before running it. No hardware run starts from the default command.
+
 See [placement and matrix tests](../../docs/rdna3-placement.md) for the offline
 admission suite, measured layer orders and the explicit single-case hardware runner.
 

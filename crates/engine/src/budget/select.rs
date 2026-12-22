@@ -1,6 +1,48 @@
 //! Weight placement against one immutable heap snapshot.
 use super::*;
 
+impl Admission {
+    /// Report a capacity shortfall on the repriced layout only. Invalid snapshots
+    /// and pricing errors are distinct from a recoverable load refusal.
+    pub fn recheck_reported(
+        self,
+        s: &Snapshot,
+        rejected: impl FnOnce(&Self),
+    ) -> Result<Self, String> {
+        s.validate()?;
+        let a = self.cost.price(self.plan, self.layers, s)?;
+        a.check_capacity(s).inspect_err(|_| rejected(&a))?;
+        Ok(a)
+    }
+}
+
+/// Only immutable tensor placements are memoized. Never share admissions, free
+/// memory, model mappings or decoder state across rows of a snapshot replay.
+pub struct Plans<'a> {
+    model: &'a Model,
+    cache: Option<std::collections::HashMap<(u64, bool, bool), Plan>>,
+}
+
+impl<'a> Plans<'a> {
+    pub fn new(model: &'a Model) -> Self {
+        Self { model, cache: None }
+    }
+    pub fn replay(model: &'a Model) -> Self {
+        Self {
+            model,
+            cache: Some(Default::default()),
+        }
+    }
+    fn get(&mut self, order: &SpillOrder, bar: bool, n: usize, mtp: bool) -> Plan {
+        let build = || order.serving_plan(self.model, bar, n, mtp);
+        let Some(cache) = &mut self.cache else {
+            return build();
+        };
+        let mask = order.layers(n).iter().fold(0, |bits, i| bits | (1u64 << i));
+        cache.entry((mask, bar, mtp)).or_insert_with(build).clone()
+    }
+}
+
 impl Cost {
     /// None selects the smallest feasible spill. An explicit count never changes.
     pub fn choose(
@@ -33,6 +75,18 @@ impl Cost {
         count: Option<usize>,
         order: &SpillOrder,
         mtp: bool,
+        rejected: impl FnMut(&Admission),
+    ) -> Result<Admission, String> {
+        self.choose_prepared(&mut Plans::new(model), s, count, order, mtp, rejected)
+    }
+
+    pub fn choose_prepared(
+        &self,
+        plans: &mut Plans<'_>,
+        s: &Snapshot,
+        count: Option<usize>,
+        order: &SpillOrder,
+        mtp: bool,
         mut rejected: impl FnMut(&Admission),
     ) -> Result<Admission, String> {
         s.validate()?;
@@ -47,12 +101,12 @@ impl Cost {
             // free visible VRAM. Leave BAR for mapped serving inputs.
             let fixed =
                 cfg!(feature = "kv-sweep") && std::env::var("PF_KV_BUDGET").as_deref() == Ok("1");
-            let mut p = order.serving_plan(model, !fixed, n, mtp);
+            let mut p = plans.get(order, !fixed, n, mtp);
             if !fixed
                 && !shared
                 && p.bytes(Heap::Bar) + self.bar.max(weights::BAR_KEEP) > s.effective(1).free()
             {
-                p = order.serving_plan(model, false, n, mtp);
+                p = plans.get(order, false, n, mtp);
             }
             let a = self.price(p, order.layers(n), s)?;
             if let Err(e) = a.check(s) {

@@ -46,7 +46,7 @@ pub use side::{SideError, SideStart};
 mod shelf;
 pub mod suffix;
 pub mod swarm;
-pub use session::{ParkOutcome, Session};
+pub use session::{ParkOutcome, Session, Stored, identity};
 use session::{SWAP_MIN, checkpoint};
 use timeline::{Probe, Side};
 

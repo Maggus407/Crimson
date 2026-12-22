@@ -20,8 +20,8 @@ extern crate stdio;
 
 use ash::vk;
 use std::{ffi::CStr, fmt, marker::PhantomData};
-
 mod error;
+mod identity;
 pub mod kernels;
 mod matrix;
 mod memory;

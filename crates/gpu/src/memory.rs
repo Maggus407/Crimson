@@ -10,7 +10,7 @@ pub(crate) use cap::Admission;
 pub use keep::DeviceKeep;
 mod cgroup;
 mod limits;
-pub use cgroup::placement_ram;
+pub use cgroup::{paged_ple, placement_ram};
 mod report;
 pub use limits::available_ram;
 

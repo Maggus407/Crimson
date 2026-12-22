@@ -3,6 +3,14 @@
 use super::*;
 mod positioned;
 
+impl GgufFile {
+    /// Metadata of the original descriptor used for mapping and streaming,
+    /// even if the directory entry has been replaced since the open.
+    pub fn opened_metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.lanes[0].metadata()
+    }
+}
+
 /// A model made of one or more GGUF shards (`*-0000N-of-0000M.gguf`).
 pub struct Model {
     pub files: Vec<GgufFile>,

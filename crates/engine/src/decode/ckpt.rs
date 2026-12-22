@@ -2,6 +2,8 @@
 
 use super::*;
 mod ahead;
+mod disk;
+pub use disk::{DISK_BLOCK, DISK_POINTS, DiskBudget, DiskImport, disk_budget};
 mod park;
 pub(super) use ahead::Saved;
 mod snapshot;

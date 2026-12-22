@@ -1228,6 +1228,8 @@ version = "0.2.0"
 dependencies = [
  "gguf",
  "quant",
+ "serde_json",
+ "sha2",
  "tokenizer",
 ]
 
@@ -1765,6 +1767,7 @@ dependencies = [
  "http-body-util",
  "image",
  "model",
+ "rustix",
  "serde_json",
  "sha2",
  "stdio",

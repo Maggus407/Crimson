@@ -47,9 +47,16 @@ pub fn load(g: &mut Gpu, model: &gguf::Model) -> (DeviceWeights, LoadReport) {
         chunk,
         shortlist: 0,
         row: 0,
-        ple: model.files[model.tensor(weights::HOST_ONLY[0]).unwrap().shard]
-            .mmap
-            .len() as u64,
+        ple: {
+            let bytes = model.files[model.tensor(weights::HOST_ONLY[0]).unwrap().shard]
+                .mmap
+                .len() as u64;
+            if gpu::paged_ple() {
+                bytes.min(1 << 30)
+            } else {
+                bytes
+            }
+        },
         reserve: 1 << 30,
         cache_limit: Some(engine::decode::resident_host_bytes(ctx, hot, q8, 1)),
         park: 0,

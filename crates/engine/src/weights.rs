@@ -97,7 +97,11 @@ pub(crate) fn upload_plan(
     // disk read per row (0.4–0.7 ms per token measured 2026-12-06 with 1.7 of 10.7 GiB cached, against
     // 0.02 ms warm). Read the whole table into the page cache in the background.
     check_live(cancelled)?;
-    let warm = model.tensor(HOST_ONLY[0]).and_then(|t| model.prefetch(t));
+    let warm = if gpu::paged_ple() {
+        None
+    } else {
+        model.tensor(HOST_ONLY[0]).and_then(|t| model.prefetch(t))
+    };
     let t0 = Instant::now();
     let (arenas, tensors) = allocate_and_upload(
         &p.arenas,

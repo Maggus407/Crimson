@@ -39,22 +39,49 @@ pub fn select(
     Ok((Arc::new(w), options, mtp))
 }
 
-/// Path-free metadata for --print-config and /v1/models. Hash only on request,
-/// from the actual mappings, outside request processing.
-pub fn ngram(w: &Weights, hash: bool) -> Value {
+/// The disk-cache key may reuse reporting digests only when this process
+/// computed them from the mapped files. Benchmark metadata alone is insufficient.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WeightHashes {
+    Benchmark,
+    Mapped,
+}
+
+impl WeightHashes {
+    fn file(self, file: &model::gguf::GgufFile) -> String {
+        if self == Self::Mapped {
+            return sha256(&file.mmap);
+        }
+        let metadata = file.opened_metadata().ok();
+        model::hash::sha256_bytes(&file.path, metadata.as_ref(), &file.mmap)
+    }
+}
+
+/// Path-free metadata for --print-config and /v1/models.
+pub(crate) fn ngram(w: &Weights, hash: Option<WeightHashes>) -> Value {
     let t = w.ngram;
     let mut value = json!({
         "source": t.source(), "format": t.format.name(), "row_bytes": t.row_bytes,
         "bytes": t.bytes, "offset": t.offset, "mapped_bytes": t.mapped_bytes,
     });
-    if hash {
+    if let Some(policy) = hash {
         eprintln!("crimson-server: hashing primary weights and selected host table");
-        let table = &w.model.files[w.ple_table.t.shard].mmap;
-        value["primary_sha256"] = json!(sha256(&w.model.files[0].mmap));
+        value["primary_sha256"] = json!(policy.file(&w.model.files[0]));
         if let Ok(template) = w.model.kv_str("tokenizer.chat_template") {
             value["template_sha256"] = json!(sha256(template.as_bytes()));
         }
-        let (file, payload) = table_hashes(table, t.offset as usize, t.bytes as usize);
+        let table = &w.model.files[w.ple_table.t.shard];
+        let (offset, len) = (t.offset as usize, t.bytes as usize);
+        let (file, payload) = match policy {
+            WeightHashes::Mapped => model::hash::sha256_mapped_and_range(&table.mmap, offset, len),
+            WeightHashes::Benchmark => model::hash::sha256_file_and_range(
+                &table.path,
+                table.opened_metadata().ok().as_ref(),
+                &table.mmap,
+                offset,
+                len,
+            ),
+        };
         value["file_sha256"] = json!(file);
         value["payload_sha256"] = json!(payload);
     }
@@ -70,31 +97,8 @@ pub(crate) fn hex(hash: Sha256) -> String {
     out
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     hex(Sha256::new().chain_update(bytes))
-}
-
-// Hash both forms during one pass over the table, which may exceed available RAM.
-fn table_hashes(file: &[u8], offset: usize, len: usize) -> (String, String) {
-    let (header, data) = file.split_at(offset);
-    let (data, trailer) = data.split_at(len);
-    let mut whole = Sha256::new().chain_update(header);
-    let mut payload = Sha256::new();
-    for chunk in data.chunks(256 * 1024) {
-        whole.update(chunk);
-        payload.update(chunk);
-    }
-    (hex(whole.chain_update(trailer)), hex(payload))
-}
-
-#[test]
-fn payload_excludes_header_and_padding() {
-    let (file, payload) = table_hashes(b"headerabc\0\0", 6, 3);
-    assert_eq!(file, sha256(b"headerabc\0\0"));
-    assert_eq!(
-        payload,
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
 }
 
 pub fn sampling(app: &App) -> Value {
@@ -159,7 +163,12 @@ pub(super) fn controller(app: &mut App, _model: &model::gguf::Model) -> Result<(
 
 /// Compute once from the mapping used to construct the worker. Length prefixes
 /// preserve token boundaries. No weights are scanned without --hash-weights.
-pub fn identity(w: &Weights, app: &App, projector: Option<&str>, hash: bool) -> Value {
+pub(crate) fn identity(
+    w: &Weights,
+    app: &App,
+    projector: Option<&str>,
+    hash: Option<WeightHashes>,
+) -> Value {
     let m = &w.model;
     let mut vocab = Sha256::new();
     for key in [
@@ -186,13 +195,11 @@ pub fn identity(w: &Weights, app: &App, projector: Option<&str>, hash: bool) -> 
         .and_then(|v| v.as_array())
         .map(|a| a.iter().map(|v| v.as_u64()).collect::<Vec<_>>());
     let vision = projector.map(|path| {
-        let digest = hash
-            .then(|| {
-                model::gguf::Model::open(path)
-                    .ok()
-                    .map(|p| sha256(&p.files[0].mmap))
-            })
-            .flatten();
+        let digest = hash.and_then(|policy| {
+            model::gguf::Model::open(path)
+                .ok()
+                .map(|p| policy.file(&p.files[0]))
+        });
         json!({"active":true,"sha256":digest})
     });
     json!({

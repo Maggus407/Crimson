@@ -60,6 +60,9 @@ Model and endpoint
   --host-cache-budget GIB  cap all host KV and checkpoint buffers, including resident and spare
                        planes, 1 to 1024 GiB. By default only heap headroom limits these buffers.
                        Model pages, token IDs and other process memory are separate.
+  --disk-cache DIR     Linux only, off by default. Save eligible conversations on unload or shutdown.
+                       Use a private 0700 directory. Files contain unencrypted prompt and output data.
+  --disk-cache-gib N   quota across profiles, 1 to 4096 GiB (40). Oldest use goes first.
   --preload            load the model into VRAM at start instead of with the first chat request
   --offline            refuse to listen on anything but a numeric loopback address. Inference works as
                        usual. The server never connects to another machine, with or without this
@@ -121,8 +124,10 @@ The model is opened at start and loaded into VRAM by the first chat request (--p
 ";
 
 /// Options that take a value.
-const VALUES: [&str; 37] = [
+const VALUES: [&str; 39] = [
     "--confirm-context",
+    "--disk-cache",
+    "--disk-cache-gib",
     "--heap-snapshot",
     "--spill-order",
     "--vram-cap-mib",
@@ -230,6 +235,19 @@ pub fn check(a: &[String]) -> Result<Early, String> {
             return Err(format!("unknown argument {k:?}; --help lists the options"));
         }
     }
+    if seen.contains("--disk-cache-gib") && !seen.contains("--disk-cache") {
+        return Err("--disk-cache-gib requires --disk-cache DIR".into());
+    }
+    for (k, v) in options(a) {
+        if k == "--disk-cache" && v.is_none_or(|d| d.trim().is_empty()) {
+            return Err("--disk-cache requires a private directory".into());
+        }
+        if k == "--disk-cache-gib"
+            && !matches!(v.and_then(|n| n.parse::<u64>().ok()), Some(1..=4096))
+        {
+            return Err("--disk-cache-gib: GiB, 1 to 4096".into());
+        }
+    }
     Ok(Early::Serve)
 }
 
@@ -330,63 +348,8 @@ pub fn check_context(
     }
 }
 
-pub fn check_ring(ctx: u32, q8: bool, explicit: bool) -> Result<(), String> {
-    use engine::attn::AttnCache;
-    if ctx > 131072 && !explicit && std::env::var_os("KV_HOT").is_none() {
-        let n = engine::attn::kv_slots(ctx, 0);
-        let ring = AttnCache::bytes_hot(ctx, q8, engine::attn::HOT_MIN);
-        if ring + AttnCache::slot_bytes(ctx, q8, n) > AttnCache::bytes(131072, true) {
-            return Err(format!("KV_SLOTS = {n}: no room for an automatic hot ring"));
-        }
-    }
-    Ok(())
-}
-
-pub fn kv_format(ctx: u32, explicit: Option<&str>) -> Result<bool, String> {
-    match explicit {
-        None => Ok(ctx > 65536),
-        Some("q8") => Ok(true),
-        Some("f16") => Ok(false),
-        Some(o) => Err(format!("--kv {o}: q8 or f16")),
-    }
-}
-
-pub fn kv_hot(ctx: u32, value: &str) -> Result<u32, String> {
-    if ctx <= 131072 {
-        return Err("--kv-hot requires a tiered --ctx above 131072".into());
-    }
-    ring_cells(ctx, value)
-}
-
-pub fn ring_cells(ctx: u32, value: &str) -> Result<u32, String> {
-    value
-        .parse::<u32>()
-        .ok()
-        .filter(|&n| (engine::attn::HOT_MIN..ctx).contains(&n) && n.is_multiple_of(1024))
-        .ok_or_else(|| {
-            format!(
-                "--kv-hot {value}: expected a multiple of 1024 from 4096 to {}",
-                ctx - 1024
-            )
-        })
-}
-
-/// Validate against the mandatory resident planes before opening the device.
-pub fn host_cache_budget(gib: &str, resident: u64) -> Result<u64, String> {
-    let n = gib
-        .parse::<u64>()
-        .ok()
-        .filter(|v| (1..=1024).contains(v))
-        .ok_or("--host-cache-budget: GiB, 1 to 1024")?
-        << 30;
-    if n < resident {
-        return Err(format!(
-            "--host-cache-budget {gib} GiB cannot fit the resident KV planes ({} MiB required before checkpoints)",
-            resident.div_ceil(1 << 20)
-        ));
-    }
-    Ok(n)
-}
+mod cache;
+pub use cache::{check_ring, host_cache_budget, kv_format, kv_hot, ring_cells};
 
 #[cfg(test)]
 mod tests;

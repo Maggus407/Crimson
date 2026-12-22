@@ -22,6 +22,54 @@ const IDENT: u32 = 0x8000_0000;
 /// A grid too small for the entire identity cannot contribute to a shared prefix.
 const SHORT_IMAGE: u32 = 0xc000_0000;
 
+/// Validate persisted markers before common() can inspect an incomplete image.
+/// A cancelled image or a grid without a complete identity is never persisted.
+pub(super) fn valid_stored(mut ids: &[u32]) -> bool {
+    while let Some(&id) = ids.first() {
+        if id < super::N_VOCAB {
+            ids = &ids[1..];
+            continue;
+        }
+        let Some([a, b, c, d, ..]) = ids.get(..4) else {
+            return false;
+        };
+        if [a >> 28, b >> 28, c >> 28, d >> 28] != [9, 10, 11, 8] || c & 256 != 0 {
+            return false;
+        }
+        let nx = (c & 0x0fff_ffff) >> 9;
+        let ny = d & 0x0fff_ffff;
+        let Some(n) = nx.checked_mul(ny).map(|n| n as usize) else {
+            return false;
+        };
+        if n < 4 || n > ids.len() || !ids[4..n].iter().all(|&t| t == IDENT) {
+            return false;
+        }
+        ids = &ids[n..];
+    }
+    true
+}
+
+#[test]
+fn disk_cells_are_whole_images_or_text() {
+    let tokens = [
+        1,
+        0x9000_0002,
+        0xa000_0000,
+        0xb000_0400,
+        0x8000_0003,
+        IDENT,
+        IDENT,
+        923,
+    ];
+    assert!(valid_stored(&tokens));
+    for stop in 2..7 {
+        assert!(!valid_stored(&tokens[..stop]));
+    }
+    for bad in [super::N_VOCAB, IDENT, SHORT_IMAGE, 0xb000_0000, u32::MAX] {
+        assert!(!valid_stored(&[bad]));
+    }
+}
+
 // The first four cells carry the entire content ID and grid. The top
 // nibble marks the first three as incomplete. A cancelled prefix or mismatch
 // there must resume before the image, including images shorter than four cells.

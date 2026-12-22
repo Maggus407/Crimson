@@ -4,7 +4,7 @@
 //! what it measured.
 //!
 //! The block records what makes two numbers comparable: commit + dirty flag, size and SHA-256 of both
-//! GGUF shards (cached by path, size and mtime in `~/.cache/amd-engine/sha256.json`), the chat
+//! GGUF shards (cached by path and file identity in `~/.cache/amd-engine/sha256.json`), the chat
 //! template's SHA-256, kernel / Mesa / firmware versions, the GPU power level, CPU governor and EPP,
 //! VRAM / GTT, and the run's own settings (`run`: context, KV format, sampling, seeds, speculation).
 
@@ -169,40 +169,37 @@ pub fn sha256_stdin(data: &[u8]) -> Option<String> {
         .map(String::from)
 }
 
-/// SHA-256 of a file, cached by path, size and mtime (a shard takes ~1 min to hash from disk).
+/// SHA-256 of a file, cached by path and file identity. The server's
+/// `--hash-weights` uses the same cache, so a benchmark environment can be
+/// hashed once per boot instead of once per fresh server.
 pub fn sha256_file(p: &Path) -> Option<String> {
-    let md = std::fs::metadata(p).ok()?;
-    let mtime = md
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_nanos() as u64;
-    let cache = Path::new(&std::env::var("HOME").ok()?).join(".cache/amd-engine/sha256.json");
-    let mut c: Map<String, Value> = std::fs::read(&cache)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    let key = p.canonicalize().ok()?.to_string_lossy().into_owned();
-    if let Some(e) = c.get(&key)
-        && e["size"] == md.len()
-        && e["mtime_ns"] == mtime
-        && let Some(h) = e["sha256"].as_str()
-    {
-        return Some(h.to_string());
+    model::hash::sha256_file(p)
+}
+
+/// Fill the shared hash cache for every model shard and the selected host
+/// table, including the table payload range. `bench-env` calls this before
+/// printing its block; a later fresh server then starts without re-reading
+/// the weights just to report their hashes.
+pub fn warm_model_hashes(path: &Path) -> Result<(), String> {
+    let replacement = model::ngram::resolve(None).map_err(|e| e.to_string())?;
+    let w =
+        model::Weights::open_with_ngram(path, replacement.as_deref()).map_err(|e| e.to_string())?;
+    let table = w.ple_table.t.shard;
+    for (index, file) in w.model.files.iter().enumerate() {
+        let metadata = file.opened_metadata().ok();
+        if index == table {
+            model::hash::sha256_file_and_range(
+                &file.path,
+                metadata.as_ref(),
+                &file.mmap,
+                w.ngram.offset as usize,
+                w.ngram.bytes as usize,
+            );
+        } else {
+            model::hash::sha256_bytes(&file.path, metadata.as_ref(), &file.mmap);
+        }
     }
-    eprintln!("benchrun: hashing {key} (cached afterwards)");
-    let h = cmd("sha256sum", &[&key])?
-        .split_whitespace()
-        .next()?
-        .to_string();
-    c.insert(
-        key,
-        json!({"size": md.len(), "mtime_ns": mtime, "sha256": h}),
-    );
-    let _ = std::fs::create_dir_all(cache.parent()?);
-    let _ = std::fs::write(&cache, serde_json::to_vec_pretty(&c).ok()?);
-    Some(h)
+    Ok(())
 }
 
 fn model(path: &Path, selected: Option<&gguf::Model>) -> Value {

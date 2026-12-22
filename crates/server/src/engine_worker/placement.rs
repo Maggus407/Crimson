@@ -31,8 +31,7 @@ pub(crate) fn configure(
     flag: impl Fn(&str) -> bool,
 ) -> Result<(), String> {
     opt.placement.keep = limits::keep()?;
-    // Extended contexts always have to pass pre-upload placement, including
-    // a default server with no explicit cap or expert placement options.
+    // Extended contexts require pre-upload placement even without explicit caps.
     opt.placement.long = opt.ctx > 262144;
     opt.placement.resident = opt.seqs > 2;
     if opt.seqs > 2
@@ -53,6 +52,9 @@ pub(crate) fn configure(
         || flag("--print-plan") && flag("--print-config")
     {
         return Err("--heap-snapshot needs --print-plan, which excludes --print-config".into());
+    }
+    if (gpu::paged_ple() || validation_mode()) && opt.placement.report.is_none() {
+        opt.placement.report = Some(Default::default());
     }
     if opt.host_expert_layers > 0 {
         eprintln!(
@@ -118,6 +120,10 @@ impl Placement {
 fn read_snapshot(path: &str, cap: Option<u64>) -> Result<(String, Snapshot), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    parse_snapshot(&v, cap)
+}
+
+fn parse_snapshot(v: &Value, cap: Option<u64>) -> Result<(String, Snapshot), String> {
     if v.get("version").is_some_and(|version| version != 1) {
         return Err("unsupported heap snapshot version".into());
     }
@@ -146,7 +152,7 @@ fn read_snapshot(path: &str, cap: Option<u64>) -> Result<(String, Snapshot), Str
         Snapshot {
             indices,
             raw,
-            ram: num(&v, "ram")?,
+            ram: num(v, "ram")?,
             cap,
         },
     ))
@@ -192,7 +198,14 @@ fn runtime(
         chunk,
         shortlist,
         row: w.output.ty().row_bytes(2048),
-        ple: w.ngram.mapped_bytes,
+        // A validation host can keep the immutable GGUF file pageable. The upload
+        // does not warm it or mlock it. Active decoded rows are charged separately
+        // by prefill_gather_bytes. Also reserve a 1 GiB file working set.
+        ple: if gpu::paged_ple() {
+            w.ngram.mapped_bytes.min(1 << 30)
+        } else {
+            w.ngram.mapped_bytes
+        },
         reserve: opt.reserve,
         cache_limit: opt.host_cache_budget,
         park: if opt.park == 0 { 0 } else { opt.park_budget },
@@ -221,6 +234,23 @@ pub fn print(
     result.map(|_| ())
 }
 
+#[cfg(feature = "disk-validation")]
+pub(crate) fn replay(
+    w: &model::Weights,
+    opt: &Options,
+    special: &[u32],
+    v: &Value,
+    plans: &mut engine::budget::Plans<'_>,
+) -> Result<Value, String> {
+    if v["version"] != 1 {
+        return Err("replay requires heap snapshot v1".into());
+    }
+    let (name, s) = parse_snapshot(v, opt.placement.cap)?;
+    let (_, mut report) = select::prepared(w, opt, special, &name, &s, plans);
+    report["placement_order"] = json!(opt.placement.order.clone().unwrap_or_default().layers(40));
+    Ok(report)
+}
+
 pub(super) struct Setup {
     pub hot: u32,
     pub chunk: Option<u32>,
@@ -244,6 +274,20 @@ impl Setup {
     }
 }
 
+fn refused(opt: &Options, report: &Value, reason: String) -> Failure {
+    // Report capacity refusals at selection and again immediately before upload.
+    if report["fits"] == false
+        && report["short_bytes"]
+            .as_object()
+            .is_some_and(|v| v.values().any(|n| n.as_u64().unwrap_or(0) > 0))
+    {
+        opt.load_refused
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    eprintln!("engine: placement {report}");
+    Failure::Unavailable(reason)
+}
+
 pub(super) fn load(
     g: &mut Gpu,
     w: &model::Weights,
@@ -252,7 +296,7 @@ pub(super) fn load(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(DeviceWeights, Setup), Failure> {
     g.set_device_keep(opt.placement.keep);
-    if opt.seqs <= 2 && !opt.placement.enabled() {
+    if opt.seqs <= 2 && !opt.placement.enabled() && !gpu::paged_ple() && !validation_mode() {
         let reserves = limits::reserves(g, w, opt, special)?;
         let (dw, _) = engine::weights::load_reserved(
             g,
@@ -275,29 +319,55 @@ pub(super) fn load(
             },
         ));
     }
-    let snapshot = || Snapshot::read(g, opt.placement.cap).map_err(Failure::Unavailable);
-    let s = snapshot()?;
+    if gpu::paged_ple() {
+        eprintln!(
+            "engine: pageable PLE validation, no warmup or pinning, 1 GiB file working set plus gather"
+        );
+    }
+    let snapshot = |phase| {
+        let cap = validation_cap(opt.placement.cap, phase)?;
+        Snapshot::read(g, cap).map_err(Failure::Unavailable)
+    };
+    let s = snapshot("select")?;
     let (result, mut report) = select(w, opt, special, &g.name, &s);
-    let a = result.map_err(|e| {
-        eprintln!("engine: placement {report}");
-        Failure::Unavailable(e)
-    })?;
-    let now = snapshot()?;
+    let a = result.map_err(|e| refused(opt, &report, e))?;
+    let now = snapshot("upload")?;
     if now.indices != s.indices {
         return Err(Failure::Unavailable("heap layout changed".into()));
     }
-    let a = a.recheck(&now).map_err(Failure::Unavailable)?;
     let park = if opt.park == 0 { 0 } else { opt.park_budget };
+    let a = a
+        .recheck_reported(&now, |denied| {
+            describe_cost(&mut report, denied, &now, park, opt.host_cache_budget);
+            report["snapshot"] = describe(&g.name, &now);
+            report["fits"] = json!(false);
+            if opt.disk_requested {
+                report["disk_cache"] = json!({"requested":true,"mode":"not_admitted"});
+            }
+        })
+        .map_err(|why| {
+            if report["fits"] == false {
+                report["error"] = json!(why);
+                refused(opt, &report, why)
+            } else {
+                Failure::Unavailable(why)
+            }
+        })?;
     describe_cost(&mut report, &a, &now, park, opt.host_cache_budget);
+    let cache = if opt.disk_requested {
+        select::describe_disk(&mut report, &a, &now, opt.host_cache_budget)
+    } else {
+        a.cost.host_kv + a.cost.checkpoints + a.cost.park_target
+    };
     report["snapshot"] = describe(&g.name, &now);
     eprintln!("engine: placement {report}");
-    g.enable_placement_checks(opt.placement.cap);
+    g.enable_placement_checks(now.cap);
     let setup = Setup {
         hot: report["hot"].as_u64().unwrap() as u32,
         batch: Some(report["batch"].as_u64().unwrap() as u32),
         chunk: Some(report["chunk"].as_u64().unwrap() as u32),
         park: a.cost.park_target,
-        cache: Some(a.cost.host_kv + a.cost.checkpoints + a.cost.park_target),
+        cache: Some(cache),
         plan: Some((a.layers.len(), report)),
     };
     let (dw, r) = a
@@ -312,3 +382,18 @@ pub(super) fn load(
 
 #[cfg(test)]
 mod tests;
+
+fn validation_mode() -> bool {
+    cfg!(all(target_os = "linux", feature = "disk-validation"))
+        && std::env::var_os("CRIMSON_VALIDATION_DIR").is_some()
+}
+
+fn validation_cap(cap: Option<u64>, phase: &str) -> Result<Option<u64>, Failure> {
+    #[cfg(all(target_os = "linux", feature = "disk-validation"))]
+    if validation_mode() {
+        return super::run::validation::budget(cap, phase)
+            .map_err(|_| Failure::Unavailable("invalid validation pressure".into()));
+    }
+    let _ = phase;
+    Ok(cap)
+}

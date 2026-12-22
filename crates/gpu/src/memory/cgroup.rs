@@ -4,6 +4,30 @@
 #[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 
+/// Limited-RAM validation must be explicitly requested at build and execution.
+pub fn paged_ple() -> bool {
+    cfg!(all(target_os = "linux", feature = "validation-paged-ple"))
+        && std::env::var("CRIMSON_VALIDATION_PAGED_PLE").as_deref() == Ok("1")
+}
+
+/// Only clean, backed, evictable pages. Do not count swap, shared memory, dirty
+/// pages or unclassified slabs. Leave a margin for kernel accounting races.
+#[cfg(any(target_os = "linux", test))]
+fn reclaimable(stat: &str) -> Option<u64> {
+    let value = |k: &str| {
+        stat.lines().find_map(|s| {
+            let (key, v) = s.split_once(' ')?;
+            (key == k).then(|| v.trim().parse::<u64>().ok()).flatten()
+        })
+    };
+    let tracked = value("inactive_file")?.checked_add(value("active_file")?)?;
+    let mut clean = tracked.min(value("file")?);
+    for k in ["shmem", "file_dirty", "file_writeback", "unevictable"] {
+        clean = clean.saturating_sub(value(k)?);
+    }
+    Some(clean.saturating_sub(512 << 20))
+}
+
 pub fn placement_ram() -> Option<u64> {
     let available = super::available_ram()?;
     #[cfg(target_os = "linux")]
@@ -58,7 +82,14 @@ fn bounded(
                 .trim()
                 .parse::<u64>()
                 .ok()?;
-            available = available.min(limit.saturating_sub(used));
+            let credit = if paged_ple() {
+                read(&dir.join("memory.stat"))
+                    .and_then(|v| reclaimable(&v))
+                    .unwrap_or_default()
+            } else {
+                0
+            };
+            available = available.min(limit.saturating_sub(used.saturating_sub(credit)));
         }
     }
     Some(available)
@@ -89,4 +120,15 @@ fn respect_nested_memory_limits() {
         bounded(100, Path::new("/cg"), Path::new(""), |_| None),
         Some(100)
     );
+}
+
+#[test]
+fn paged_ple_credits_only_clean_file_memory() {
+    let stat = "file 2147483648\nactive_file 536870912\ninactive_file 1073741824\nshmem 512\nfile_writeback 1024\nfile_dirty 2048\nunevictable 4096";
+    assert_eq!(
+        reclaimable(stat),
+        Some((1 << 30) - 512 - 1024 - 2048 - 4096)
+    );
+    assert_eq!(reclaimable(&stat.replace("shmem ", "missing ")), None);
+    assert_eq!(reclaimable(&stat.replace("4096", "2147483648")), Some(0));
 }

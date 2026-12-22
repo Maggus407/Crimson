@@ -268,13 +268,15 @@ pub struct Admission {
 impl Admission {
     /// Recheck the exact selected weights, allowing only optional cache reductions.
     pub fn recheck(self, s: &Snapshot) -> Result<Self, String> {
-        let a = self.cost.price(self.plan, self.layers, s)?;
-        a.check(s)?;
-        Ok(a)
+        self.recheck_reported(s, |_| {})
     }
 
     pub fn check(&self, snapshot: &Snapshot) -> Result<(), String> {
         snapshot.validate()?;
+        self.check_capacity(snapshot)
+    }
+
+    fn check_capacity(&self, snapshot: &Snapshot) -> Result<(), String> {
         for (i, name) in ["device", "BAR", "host", "system RAM"].iter().enumerate() {
             let (need, free) = if i == 3 {
                 (self.system, snapshot.ram)
@@ -387,4 +389,7 @@ impl Cost {
     }
 }
 
+mod disk;
+pub use disk::DiskPlan;
 mod select;
+pub use select::Plans;

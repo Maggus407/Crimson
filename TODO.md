@@ -131,6 +131,24 @@ benchmarks or memory spill.
 
 ---
 
+## TE — Test execution efficiency (user request 2026-12-22)
+
+The feature matrix stays complete: every feature still runs at each context level, cold and warm
+prefill, with independent restarts and the same memory checks. Only repeated reads of unchanged
+files are removed.
+
+- [x] TE1 `host` **Share weight digests between fresh test servers.** `benchrun` already cached shard
+  SHA-256 values in `~/.cache/amd-engine/sha256.json`, but every fresh
+  `crimson-server --hash-weights` start re-read the 20.5 GB primary shard, the 11.5 GB table shard
+  and its 10.7 GB payload. The server now uses the same cache; entries include path, size, mtime and
+  (on Unix) ctime, inode and device, and a changed identity is hashed again. `bench-env` prewarms all
+  three values in one pass. Local XTX-host measurement (page cache, no GPU; evidence in
+  `bench/results/hash-cache-20261222/`): cold server start 17.356 s, fresh server after the cache
+  0.171 s; `bench-env` prewarm 17.346 s, fresh server after it 0.171 s. On the cloud host the
+  corresponding cold weight check was 266 s of a 305 s short 16K test.
+  Hashes matched the recorded shards `9ac1d6d2…` and `419b9385…`; `cargo test -p model` and the
+  server library tests passed.
+
 ## RA — Release audit of 2026-12-13 (last 31 commits, public issues #1 #8 #13)
 
 The user's task: what was overlooked in the last 20–30 commits that can become a flaw or an issue report,

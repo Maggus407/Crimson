@@ -3,6 +3,14 @@
 Measurements and the history of every subsystem are in `TODO.md` and `TODO-history.md`; this file lists
 what changes for someone who uses the engine.
 
+## Unreleased
+
+- Linux servers can keep conversations across restarts and unloads with `--disk-cache DIR`.
+  This opt-in feature is based on [PR #25 by yzxzyz](https://github.com/Maggus407/Crimson/pull/25).
+  The v3 format checks compatibility with the loaded decoder and verifies payload blocks
+  before reuse. Earlier cache files are skipped. The files contain private conversation data.
+  See [conversations on disk](docs/server.md#conversations-on-disk) for setup, limits and diagnostics.
+
 ## 0.2.0 (2026-12-17)
 
 - The project is now Crimson. Use `crimson agent`, `crimson info` and

@@ -33,7 +33,8 @@ Use the settings from the 2026-12-04 baseline sweep below to compare the two ser
    acceptance rate. Decode tok/s depends on acceptance, so always compare at equal sampling (temp 1.0).
 6. Also record: VRAM used by the engine, GTT delta (spill detector), engine git commit, kernel/driver versions.
    Both runners (`bench-endpoint`, `examples/bench.rs`) write these into the first JSONL line themselves
-   (`crates/benchrun`; `bench-env` prints the block alone).
+   (`crates/benchrun`; `bench-env` prints the block alone and fills the weight-hash cache shared
+   with the server's `--hash-weights`).
 7. Micro-benchmarks (kernels): GPU timestamps, 1 s warm-up minimum, ≥ 7 samples, fresh process per group,
    clocks pinned (see `spike/RESULTS.md` for the harness).
 
@@ -339,6 +340,8 @@ export AMD_ENGINE_WORKLOADS="$PWD"
 ./crimson server --list-devices
 ./crimson quant-check
 ./crimson bench-env >environment.json
+# bench-env also fills ~/.cache/amd-engine/sha256.json, so fresh servers using
+# --hash-weights report the same shard digests without hashing them again.
 ./device-test --ignored --nocapture --test-threads=1 device_and_budgets upload_download_all_heaps arena_alignment axpy_and_subgroups
 ./load-test --ignored --nocapture --test-threads=1
 ./crimson server --host 127.0.0.1 --port 18090 --ctx 131072 --kv q8
@@ -364,6 +367,10 @@ runs of that build, each with the five seeds above. A cloud snapshot is a JSON
 object with `"format": "xtx-cloud-v1"` and a `runs` object mapping each sibling
 JSONL filename to its full SHA-256 digest. The private rental results retain both
 the polling reference (v1) and the current blocking-wait reference (v2).
+
+Run `bench-env` once after the model files are in place and before the first
+server. It fills the shared weight-hash cache used by `--hash-weights`, so each
+fresh test server reports the same digests without re-reading both shards.
 
 ```sh
 python3 tools/compare-xtx.py --cloud bench/results/cloud-xtx-20261211/xtx-cloud-v2.json NEW.jsonl
@@ -395,3 +402,87 @@ Keep the wait policy constant when testing other changes. Record the change in
 requests. These counters cover the whole cgroup. The engine's reported fence waits
 are wall time on the host, including scheduler delays. They cannot establish GPU
 execution time in isolation.
+
+## Local research pilots (FX00–FX10)
+
+Use a pilot to decide whether to investigate a change. Ordinary unit, integration, PR, release,
+CPU reference, KL, memory and full-matrix requirements above still apply. Opt out by using the
+original full protocol directly. No release decision comes from a pilot. Keep inputs, IDs, logs,
+timings, snapshots and manifests private and outside version control.
+
+Before GPU work, record the changed path, baseline, activation evidence, scope, primary metric,
+minimum effect, adverse limits, memory cost, required cases, exceptions and acceptance owner.
+Use existing evidence first. In a release checkout with the matching binaries, set M to a private
+copy of bench/pilot.example.json with the actual absolute model path, local Hub job UUID, unique
+session and contract. Set H to a previous plan's snapshot object and O to a new private directory
+outside the checkout. Use the same O and unchanged contract to resume. Run from the checkout root.
+
+    python3 -B tools/roofline/xtx_pilot.py "$M" --heap "$H"
+    python3 -B tools/roofline/xtx_pilot.py "$M" --out "$O" --seconds 600 --calibrate
+
+The offline check prices both resident plans without opening a device. It exits with code 2
+if either arm exceeds capacity. The runner reads the release binaries from
+`$CARGO_TARGET_DIR/release` when set and otherwise from `target/release`.
+A live run uses the Hub and
+repository locks, automatic clocks, the common XTX preflight and the plan's resident reserve.
+Use an isolated user scope with MemorySwapMax=0 and MemoryHigh=38G for this profile. Ensure no
+other process uses the selected port or model. Put STOP in O to finish the current pair. Check the
+Hub handoff before starting. Never override guard failures. Preserve failure.json and the attempt,
+diagnose the last safe boundary and change the prerequisite before a new campaign. Stop on reset.
+
+A and B are [spec depth, PF_XTX_PREFILL]. Decode compares target-only and the installed K2 head
+at fixed prefill. For V7 use path prefill, metric ttft_ms, warm false, batch 8192, A [2,0],
+B [2,1], full chunks and a partial chunk. For single-chunk decode set both flags to 0 and
+batch to 2048. For A/A use identical profiles and path aa. No automatic placement, head, context
+or batch substitution. Check actual settings after load. The profile is single-slot Q8 with F16
+prefill and no external adapter. Respect the 131072 default for normal tests. Register other
+development profiles separately. Do not pool profiles or combine them with acceptance data.
+
+One invocation without forecasts calibrates at most one unknown pair when --calibrate is given.
+Use the smallest eligible case first. For known costs set forecast_s and basis on each case from
+matched device, build, warm state, lengths, seeds and both profiles including restart and cleanup.
+The runner adds margin, rechecks budget between blocks, and preserves deferred blocks. A time
+budget is per invocation. Read events.jsonl for queue, hash, next block, estimate, usage and decision.
+A new session or source change forces fresh controls. Store results outside the source tree to
+keep the dirty diff stable. Atomic receipts bind both arms and all raw artifacts. Interrupted
+unsealed attempts never count. Run the same command after an interruption only after checking
+the cause and safe state. Explicit failures block the folder. Exact duplicate checks save work
+only within this campaign.
+
+Use bench-endpoint first-request timings separately. For warm decode count only repeats with one
+new token and N-1 cached. Check cold controls and token logs across modes. Cache disabled in one
+process can still retain shortlist state. Cold TTFT uses a fresh process per arm, a separate
+warm-up and zero prompt hits. Host file and pipeline caches are uncontrolled. Never treat a
+checkpoint as profitable without measuring creation, restore, transfers and peak memory. Keep
+depths independent until round_profile --upward has been checked against full rebuilds without
+generated branches. Synthetic padded tasks cannot establish general quality.
+
+For any family, offline audit and budget planning are also available independently.
+
+    python3 tools/roofline/crimson_pilot.py audit "$LOG"
+    python3 tools/roofline/crimson_pilot.py plan "$BLOCKS" --seconds 120
+
+BLOCKS is a development manifest with mode development and a blocks array of id, tier
+(required, probe, expand), a_s, b_s and overhead_s. Audit accepts complete single-turn
+bench-endpoint JSONL. It cannot certify output equality. Choose the appropriate existing runner
+for other paths and apply the same contract, budget and paired evidence rules.
+
+| Path | Smallest useful check | Keep for confirmation |
+|---|---|---|
+| Drafter | Fixed K, fingerprint, discriminating vector, target oracle, code and reasoning | Verify, correction, rollback, sampling law, long free generation |
+| Prefill | Full and partial chunks with identical routing and cold prompt | Boundary, TTFT, first decode, memory and quality |
+| Kernel | Actual and edge shapes, CPU reference, device stamps | Uninstrumented request share and KL where applicable |
+| KV or GDN | Both sides of the actual boundary, real inputs | Depth plus output, evictions, recall, flips and restore |
+| Quant or model | Headers, shapes and selected logits against independent reference | Quality gates and resident size per profile |
+| Harness | Tool, edit, cancel and resume with two clients for concurrency | Isolation, streaming, fairness, P95 and follow-up |
+| CPU or I/O | Known files, cold and warm cache with invalidation | Startup through usable answer and integrity |
+
+Check A/A noise first. Balance AB and BA on different tasks. Group seeds per prompt. For paths
+where different samples are valid, use a distributional oracle instead of the strict ID adapter.
+Stop on errors. Keep mixed or small effects open. Postpone losses only without other benefits.
+Vary one axis at a time. Never prune uncalibrated classes. Randomly audit a deferred case each
+campaign, restore any missed class and add a regression test. For independent confirmation freeze
+new prompt IDs, sample sizes and endpoint before starting. Compute paired prompt intervals only
+there. Keep holdouts separate, turn off debug traces and repeat the entire promised acceptance
+matrix with fresh controls. Report elapsed time and reservation to the same decision separately
+from development, queue, busy sample estimates and final acceptance. Credit no open outcomes.

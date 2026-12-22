@@ -214,12 +214,81 @@ the worker skips the abandoned command. Teardown already in progress finishes. E
 16,384 image embeddings. Messages between assistant replies share that limit.
 Images from earlier turns still count toward the context and the request body limit of 64 MiB.
 
+### Conversations on disk
+
+Linux servers can save eligible conversations when releasing the GPU. This is
+**off by default**. Give a single trusted server its own local directory.
+For example, start the server with one sequence and speculative decoding.
+
+```sh
+crimson server --offline --seqs 1 --spec 2 \
+  --disk-cache "$HOME/.local/state/crimson/conversations" --disk-cache-gib 40
+```
+
+Keep sending the full conversation after a restart. On a matching request the
+server compares the available RAM prefix with compatible disk checkpoints. It
+can restore a point before the end of the shared prefix and compute the rest.
+A short match or a slow read may cost more than prefill. The cache considers
+histories with at least 4,096 fed tokens and requires at least 1,024 tokens of
+additional reuse. An identical prompt still needs a final input token.
+
+* The server saves live and eligible parked histories during orderly teardown,
+  including `POST /unload`, idle unload and normal SIGTERM. Give a service manager
+  enough time for export and synchronization. A crash can lose changes since
+  the last successful save. Incomplete writes cannot become a restore point.
+* **Treat the directory like a transcript.** Files contain recoverable prompt
+  and response token IDs and decoder state. They are unencrypted. Keep the
+  directory out of version control, backups and synchronized folders if these
+  are shared. Stop the server before deleting its files. Send
+  `"cache_prompt": false` on a private request to bypass lookup, reuse and
+  persistence for that turn. This does not erase older public histories.
+* The directory must belong to the server user with mode 0700. Files must be
+  private regular files with mode 0600 and one link. Use a path without
+  symlinks. A directory lock prevents concurrent workers from sharing it.
+  On setup failure the server logs the reason and disables disk persistence.
+* The quota is **1–4,096 GiB**, default 40, shared across recognized v3
+  profiles. Recent use wins. A complete replacement may need temporary free
+  space beyond that quota. A long Q8 conversation costs about 12.7 kB per
+  token plus up to six checkpoints of about 66 MB each. F16 needs more.
+  Plan free space for both old and new files and the rest of the system.
+* A cold start checks full model and active table contents, which can add
+  substantial startup time. The executable, physical Vulkan adapter and driver,
+  projector, actual kernel selection, placement and cache layout determine
+  compatibility. A different profile can coexist until quota eviction. Old
+  versions are skipped. A SHA-256 checksum covers each 4 MiB block and its
+  position. Use a trusted directory even with these integrity checks.
+* This mode requires a single sequence, MTP and the Linux file backend.
+  `--seqs 2`, `--spec 0`, a native checkpoint owner and H20 side mode
+  disable it. Strict prefill, private native checkpoint and side requests have
+  separate policies. Text requests with active tools at temperature zero use
+  strict prefill to match an empty session. They bypass disk restore and
+  export. Their timings can report `other_policy` even with caching enabled.
+  Images require the same projector and matching content.
+
+#### Check an actual restore
+
+Use `--print-plan` with the intended launch options to check admission. It
+opens Vulkan unless a raw `--heap-snapshot FILE` is supplied. Inspect
+`disk_cache.mode`, `available`, `points`, `staging` and `peak`. The optional
+transfer budget can be refused even if inference fits. Inspect
+`GET /v1/models` after loading for the actual placement, resource counts and
+`disk_cache` settings.
+
+For a non-streaming response, check `timings.disk_cache.source` and `reason`.
+A measured hit has `source=disk`, `reason=hit`, a positive `point` equal to
+`timings.cache_n`, and transferred bytes. Add `timings.prompt_n` to
+`timings.cache_n` to recover the full prompt count. A RAM hit, a readable
+file and a successful admission plan each measure something different.
+Cold prefill may round differently from a continued conversation. Compare
+restored output against the same uninterrupted continuation.
+
 ### Optional components
 
 Omit `--mmproj` to keep vision off. With `--spec 0` the server skips
 the MTP revision digest, upload of block 40, draft tensor addresses,
 MTP prefill and drafting. Shared tensor metadata, kernels and the common
-cache layout remain. An explicit `--hash-weights` reads the entire file.
+  cache layout remain. An explicit `--hash-weights` identifies the entire file;
+  its digest is reused while the file identity is unchanged.
 The server itself starts no agent and saves no native prompt checkpoint.
 
 Leave `AMD_DECISION` unset or disabled for the ordinary path. With
@@ -287,7 +356,7 @@ most often needed:
 | `--diagnostics` | Write a schema 1 JSON record to stderr on generation completion, including failure or disconnect. |
 | `--model FILE\|DIR` | select the first shard directly or search a particular directory |
 | `--ngram FILE` | Override the [host n-gram table](setup.md#choosing-the-host-n-gram-table). Takes priority over `AMD_ENGINE_NGRAM`. |
-| `--hash-weights` | Read the effective weights at startup to report SHA-256 values for benchmarks. Off by default. |
+| `--hash-weights` | Report SHA-256 values of the effective weights at startup for benchmarks. Off by default. Benchmark digests are cached by path and file identity in `~/.cache/amd-engine/sha256.json`, shared with `benchrun`. A changed file is hashed again. With conversation persistence enabled, the server always hashes the current mappings directly. |
 | `--print-config` | preview the selected model and settings without loading the GPU |
 | `--ctx 65536 \| 98304 \| 131072 \| 262144` | context size (default 131072). `16384` and `32768` also leave more VRAM to the desktop. |
 | `--experimental-context` | Allow 393,216, 524,288, 786,432 or 1,048,576 positions with Q8, one sequence and a successful memory check. See [capacity and retrieval](context-compression-report.md) and the [guarded XTX launcher](xtx-context-checks.md). |
@@ -310,6 +379,8 @@ most often needed:
 | `--park N` | keep up to N conversations in host memory alongside the resident conversations (0–64, default 3). Set to 0 to disable parking. |
 | `--park-budget GIB` | shared budget for parked token IDs, checkpoints and packed caches (1–1024 GiB, default 4). Tiered host planes are separate. |
 | `--host-cache-budget GIB` | optional limit on host KV and checkpoint buffers (1–1024 GiB), including resident and parked planes, packed caches, spares and temporary overlap. The Vulkan heap reserve still applies. |
+| `--disk-cache DIR` | Linux only. Save eligible conversations in a private local directory during teardown. Off by default. [Details](#conversations-on-disk) |
+| `--disk-cache-gib N` | quota for recognized conversations across profiles (1–4096 GiB, default 40). Requires `--disk-cache`. Allow extra room for temporary files |
 | `--idle-unload SECONDS` | free the card after this long without a request. Zero disables idle unload. |
 | `--unload-timeout SECONDS` | Return HTTP 504 after this wait. Zero or omitted waits indefinitely. |
 | `--reasoning-budget N` | Default thinking limit. Zero ends thinking immediately and -1 disables the default. |

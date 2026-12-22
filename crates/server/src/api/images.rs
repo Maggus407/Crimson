@@ -10,8 +10,7 @@
 use super::*;
 use crate::worker::{ImageInput, ImagePixels, pixels};
 use image::ImageDecoder;
-use std::hash::{BuildHasher, Hasher, RandomState};
-use std::sync::LazyLock;
+use sha2::{Digest, Sha256};
 use vision::{IMAGE_PAD, prep};
 
 /// 192 MiB of normalized RGB32 pixels at 32 x 32 per embedding.
@@ -53,16 +52,20 @@ fn base64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Process-local identity of the pixels the tower will see.
+/// Identity of the pixels the tower will see. The same in every process: conversations on disk
+/// (`--disk-cache`) name their images by it.
 fn content_id(px: &prep::Pixels) -> u64 {
-    static KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-    let mut h = KEYS.build_hasher();
-    h.write_usize(px.w);
-    h.write_usize(px.h);
-    for v in &px.data {
-        h.write_u32(v.to_bits());
+    let mut h = Sha256::new()
+        .chain_update((px.w as u64).to_le_bytes())
+        .chain_update((px.h as u64).to_le_bytes());
+    let mut buf = [0; 4096];
+    for part in px.data.chunks(buf.len() / 4) {
+        for (b, v) in buf.chunks_exact_mut(4).zip(part) {
+            b.copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+        h.update(&buf[..4 * part.len()]);
     }
-    h.finish()
+    u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
 }
 
 struct Budget {

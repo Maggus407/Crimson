@@ -9,6 +9,9 @@ pub struct Options {
     pub(crate) load_refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) snapshot: Option<super::snapshot::Snapshot>,
+    /// Conversations kept across restarts (`--disk-cache`).
+    pub(crate) disk_requested: bool,
+    pub(crate) disk: Option<super::disk::Disk>,
     pub resources: crate::engine_worker::resources::Shared,
     pub worker_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub chunk: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -114,6 +117,8 @@ impl Options {
     pub fn serving() -> Options {
         Options {
             snapshot: None,
+            disk_requested: false,
+            disk: None,
             shutdown: Default::default(),
             chunk: Default::default(),
             batch: Default::default(),

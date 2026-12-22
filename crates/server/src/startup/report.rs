@@ -28,6 +28,11 @@ impl Resolved {
         let flag = |k: &str| flags.flag(k);
         let arg = |k: &str| flags.arg(k);
         let exe = std::env::current_exe().ok();
+        let hash = flag("--hash-weights").then_some(if opt.disk_requested {
+            profile::WeightHashes::Mapped
+        } else {
+            profile::WeightHashes::Benchmark
+        });
 
         app.set_slot_capacity(opt.seqs);
         app.config = serde_json::json!({
@@ -38,7 +43,7 @@ impl Resolved {
             "diagnostics":flag("--diagnostics"),
             "model_source":model::model_source(arg("--model").is_some()),
             "mtp_active":opt.depth.drafts()>0,
-            "ngram": profile::ngram(w, flag("--hash-weights")),
+            "ngram": profile::ngram(w, hash),
             "sampling": profile::sampling(app),
             "mmproj": opt.vision.as_ref().map(|_| true),
             "image_tokens": app.vision.as_ref().map(|v| [v.min_tokens, v.max_tokens, v.cap]),
@@ -95,8 +100,7 @@ impl Resolved {
                 serde_json::json!(n > 1 && opt.suffix.is_some_and(|p| p.marks.is_some()));
         }
         app.config["isolated_swarm"] = serde_json::json!(opt.seqs == 2);
-        app.config["identity"] =
-            profile::identity(w, app, arg("--mmproj").as_deref(), flag("--hash-weights"));
+        app.config["identity"] = profile::identity(w, app, arg("--mmproj").as_deref(), hash);
         opt.placement.describe_config(&mut app.config);
         profile::swarm(&mut app.config, addr).unwrap_or_else(|e| die(e));
         profile::controller(app, &w.model).unwrap_or_else(|e| die(e));

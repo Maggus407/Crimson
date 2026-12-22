@@ -97,6 +97,8 @@ impl<'g> Decoder<'g> {
             eps: self.eps,
             stride: 12288,
         };
+        #[cfg(feature = "disk-validation")]
+        record_conv(pf.xtx.is_some());
         if let Some(xtx) = &pf.xtx {
             let (k, tile) = (&xtx.conv, 4);
             // The projections have completed. Read their native layout and
@@ -250,5 +252,24 @@ fn prep_fits_serving_scratch() {
         let (_, used) = gdn_s(0, t, 0, false);
         let (_, moe) = moe_s(0, t, 0, false);
         assert!(used + t / 16 * PREP_BYTES <= moe, "{t} tokens");
+    }
+}
+
+#[cfg(feature = "disk-validation")]
+thread_local! {
+    static CONV_DISPATCHES: std::cell::Cell<(u64,u64)> = const {std::cell::Cell::new((0,0))};
+}
+
+#[cfg(feature = "disk-validation")]
+fn record_conv(fused: bool) {
+    let (generic, xtx) = CONV_DISPATCHES.get();
+    CONV_DISPATCHES.set((generic + u64::from(!fused), xtx + u64::from(fused)));
+}
+
+#[cfg(feature = "disk-validation")]
+impl Decoder<'_> {
+    /// Actual GDN convolution recordings since the previous probe on this worker.
+    pub fn take_prefill_dispatches(&self) -> (u64, u64) {
+        CONV_DISPATCHES.replace((0, 0))
     }
 }

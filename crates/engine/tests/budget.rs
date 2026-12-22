@@ -95,6 +95,38 @@ fn permutations_move_only_complete_triples() {
     }
 }
 #[test]
+fn r13_recheck_reports_only_capacity_refusals() {
+    let Some(m) = model() else { return };
+    let full = snapshot(false);
+    let cost = profile().cost().unwrap();
+    let choose = || {
+        cost.choose(&m, &full, Some(0), &SpillOrder::default())
+            .unwrap()
+    };
+    let mut now = full;
+    let requirement = choose().need[0];
+    now.raw[0].budget = requirement - 1;
+    let mut calls = 0;
+    let error = choose()
+        .recheck_reported(&now, |a| {
+            calls += 1;
+            assert_eq!(a.need[0], requirement);
+            assert!(a.layers.is_empty());
+        })
+        .unwrap_err();
+    assert_eq!(calls, 1);
+    assert!(error.ends_with("short 1 bytes"));
+    now.raw[0].budget += 1;
+    choose().recheck_reported(&now, |_| panic!("fits")).unwrap();
+    now.indices[2] = now.indices[0];
+    assert!(
+        choose()
+            .recheck_reported(&now, |_| panic!("invalid snapshot"))
+            .is_err()
+    );
+}
+
+#[test]
 fn every_spill_boundary() {
     let Some(m) = model() else { return };
     let cost = profile().cost().unwrap();

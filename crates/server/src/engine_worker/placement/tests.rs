@@ -1,4 +1,22 @@
 use super::*;
+
+#[test]
+fn r13_repeated_placement_refusals_are_visible_in_health() {
+    use std::sync::atomic::Ordering;
+    let opt = Options::serving();
+    let config = json!({"fits":false,"error":"invalid device"});
+    let _ = refused(&opt, &config, "invalid device".into());
+    assert!(!opt.load_refused.load(Ordering::Acquire));
+    for heap in ["device", "bar", "host", "ram"] {
+        opt.load_refused.store(false, Ordering::Release);
+        let report = json!({"fits":false,"short_bytes":{(heap):1}});
+        let msg = format!("{heap}: need 100 bytes, free 99, short 1 bytes");
+        for _ in 0..2 {
+            assert!(matches!(refused(&opt,&report,msg.clone()),Failure::Unavailable(e) if e==msg));
+            assert!(opt.load_refused.load(Ordering::Acquire));
+        }
+    }
+}
 #[test]
 fn only_a_complete_load_commits_the_automatic_count() {
     let mut placement = Placement::default();

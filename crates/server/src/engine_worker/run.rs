@@ -5,6 +5,8 @@ mod finish;
 mod progress;
 mod report;
 mod trace;
+#[cfg(all(feature = "disk-validation", target_os = "linux"))]
+pub(super) mod validation;
 use super::{Options, failure, held::Held, marks::header_marks, request::gen_stats, snapshot};
 use crate::budget::Track;
 use crate::rounds::write_rounds;
@@ -47,6 +49,7 @@ struct Inputs {
 pub(super) struct Run<'w> {
     pub(super) h20: Option<serde_json::Value>,
     checkpoint: Option<serde_json::Value>,
+    disk_cache: Option<serde_json::Value>,
     pub(super) swarm_pair: Option<crate::worker::SwarmPair>,
     pub(super) sibling_rounds: usize,
     pub(super) gen_: Option<Gen<'w>>,
@@ -118,6 +121,8 @@ impl<'w> Run<'w> {
             cancel,
             queued,
         } = job;
+        #[cfg(all(feature = "disk-validation", target_os = "linux"))]
+        let req = validation::policy(req);
         let seed = req.seed.unwrap_or_else(|| {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -170,7 +175,7 @@ impl<'w> Run<'w> {
         };
         let track = req.think_budget.clone().map(Track::new);
         let n = req.max_tokens;
-        let checkpoint = match snapshot::restore(shop, &req) {
+        let (checkpoint, disk_cache) = match snapshot::restore_any(shop, &req, &rows) {
             Ok(status) => status,
             Err(e) => return Start::fatal(sink, failure(e)),
         };
@@ -180,6 +185,7 @@ impl<'w> Run<'w> {
         let mut run = Box::new(Run {
             h20: None,
             checkpoint,
+            disk_cache,
             swarm_pair: inp.req.swarm_pair.as_deref().copied(),
             sibling_rounds: 0,
             gen_: None,
@@ -261,14 +267,15 @@ impl<'w> Run<'w> {
             depth: opt.request_depth(side, wide, stops),
             params: self.params,
             eog: shop.eog,
-            first_logits: opt.test_schedule && self.first.is_none(),
+            first_logits: (opt.test_schedule && self.first.is_none())
+                || crate::worker::capture_logits(&inp.req),
             prompt_window: true,
             prefill: true,
             ckpt_every: self.keep.0,
             ckpt_gen: self.keep.1,
             park: self.keep.2,
             cancel: Some(&*inp.cancel),
-            round_log: shop.round_log.is_some(),
+            round_log: shop.round_log.is_some() || crate::worker::capture_logits(&inp.req),
             suffix: if side { None } else { opt.suffix },
             images: cells,
         };

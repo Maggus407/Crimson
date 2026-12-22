@@ -7,6 +7,9 @@ fn main() {
     let model = std::env::args()
         .nth(1)
         .map_or_else(benchrun::default_model, Into::into);
+    if let Err(e) = benchrun::warm_model_hashes(&model) {
+        eprintln!("bench-env: cannot prewarm the weight hash cache: {e}");
+    }
     let v = benchrun::env_block(&model, serde_json::json!({"runner": "bench-env"}));
     println!("{}", serde_json::to_string_pretty(&v).unwrap());
 }

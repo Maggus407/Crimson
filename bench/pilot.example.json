@@ -1,0 +1,45 @@
+{
+  "campaign": "local-decode",
+  "session": "replace-with-fresh-session",
+  "hypothesis": "decode improves rate on both tasks",
+  "path": "decode",
+  "metric": "tok_s",
+  "minimum": 0.08,
+  "adverse": "zero ID mismatch, discuss decode loss >=2%",
+  "memory": "resident q8, 8192 batch, no offload",
+  "exceptions": "short local pilot only",
+  "acceptance": "bench/PROTOCOL.md, independent holdouts and full matrix",
+  "ctx": 65536,
+  "model": "/absolute/local/path/to/first-shard.gguf",
+  "A": [
+    0,
+    1
+  ],
+  "B": [
+    2,
+    1
+  ],
+  "cases": [
+    {
+      "id": "code",
+      "tokens": 4096,
+      "task": "Write a Python function to validate a nested JSON document with a stack. Include unit tests.",
+      "order": "AB",
+      "repeat": 0
+    },
+    {
+      "id": "reason",
+      "tokens": 32768,
+      "task": "How many ways can 11 distinct books be arranged on three nonempty numbered shelves? Show each step.",
+      "order": "BA",
+      "repeat": 0
+    }
+  ],
+  "warm": true,
+  "limit": 96,
+  "seeds": 3,
+  "temp": 1.0,
+  "job": "00000000-0000-0000-0000-000000000000",
+  "batch": 8192,
+  "other_benefit": false
+}

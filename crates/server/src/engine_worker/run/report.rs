@@ -38,10 +38,17 @@ impl<'w> Run<'w> {
         }
         #[cfg(feature = "transfer-profile")]
         shop.g.report_transfers("request");
+        #[cfg(all(feature = "disk-validation", target_os = "linux"))]
+        if crate::worker::capture_logits(req)
+            && let Err(e) = validation::record(req, &g, shop.g, dec, shop.sess)
+        {
+            eprintln!("engine: validation evidence failed: {e}");
+        }
         let s = &mut g.stats;
         let session = SessionTimes {
             h20: self.h20.take(),
             checkpoint: self.checkpoint.take(),
+            disk_cache: self.disk_cache.take(),
             swarm: s.swarm.take(),
             pair_rounds: s.pair_rounds,
             sibling_rounds: self.sibling_rounds,
@@ -80,6 +87,9 @@ impl<'w> Run<'w> {
         }
         let mut st = gen_stats(&g, req, shop.load_s, self.t_req, self.image, session);
         st.queue_s = self.queue_s;
+        if let Some(disk) = &shop.opt.disk {
+            disk.measured(&mut st);
+        }
         self.sink.take().unwrap().finish(Ok(st));
         shop.load_s = 0.0;
     }

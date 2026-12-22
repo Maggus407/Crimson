@@ -1,8 +1,10 @@
 //! What the decoder holds between requests: the live sequence, its checkpoints, parked sequences.
 
 use super::*;
+mod disk;
 mod reservations;
 mod snapshot;
+pub use disk::{Stored, identity};
 pub(super) use reservations::checkpoint_ahead;
 use reservations::replaced;
 
@@ -47,6 +49,8 @@ pub struct Session {
     pub(super) budget: Option<u64>,
     pub(super) clock: u64,
     pub(super) marks: Marks,
+    /// State before a parked conversation was settled for final disk export.
+    pub(super) disk_end: Option<(usize, bool, bool)>,
     /// Incoming request metadata is independent of the seat chosen during routing.
     pub(super) next: header::Incoming,
     /// The suffix index of the last prompt (TODO DC11), for the next request to extend.
@@ -187,6 +191,7 @@ impl Session {
 
     /// Forgets the live sequence and its checkpoint protection.
     pub fn clear(&mut self) {
+        self.disk_end = None;
         self.next = header::Incoming::default();
         self.begin_prompt(0, header::Incoming::default());
         self.marks = Marks::default();
@@ -244,7 +249,8 @@ impl Session {
             return Ok(attempt.record(st, ParkOutcome::Skipped, reason));
         }
         // A parked sequence resumes at checkpoints only, so give its end one first.
-        let mtp_tok = self.spec.then(|| self.seq[self.fed]);
+        // A settled restore is already caught up. Never invent an MTP token.
+        let mtp_tok = self.seq.get(self.fed).copied().filter(|_| self.spec);
         let end_win = dec.after_window();
         let end_new = dec.checkpoint_at(fed) != Some(fed);
         let mut keep_live = self.marks.keep_lens(self.fed);
@@ -301,6 +307,9 @@ impl Session {
         });
         attempt.after_allocation(dec, &result);
         let Some(mut p) = allow_host_refusal(result)? else {
+            if end_win && !dec.after_window() {
+                dec.step_first(fed);
+            }
             let reason = if dec.cache_refusals() > refusals {
                 "host_cache_budget"
             } else {

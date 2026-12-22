@@ -8,6 +8,24 @@ pub(super) fn select(
     name: &str,
     s: &Snapshot,
 ) -> (Result<Admission, String>, Value) {
+    prepared(
+        w,
+        opt,
+        special,
+        name,
+        s,
+        &mut engine::budget::Plans::new(&w.model),
+    )
+}
+
+pub(super) fn prepared(
+    w: &model::Weights,
+    opt: &Options,
+    special: &[u32],
+    name: &str,
+    s: &Snapshot,
+    plans: &mut engine::budget::Plans<'_>,
+) -> (Result<Admission, String>, Value) {
     let chunk = if gpu::window_prefill() {
         0
     } else {
@@ -17,6 +35,13 @@ pub(super) fn select(
         "ctx":opt.ctx,"hot":opt.hot,"kv":if opt.kv_q8 {"q8"} else {"f16"},"seqs":opt.seqs,
         "spec":opt.depth.drafts(),"mtp_weights":opt.depth.drafts()>0,"expert_cache_bytes":0,"chunk":chunk});
     opt.describe_sequences(&mut report);
+    if gpu::paged_ple() {
+        report["validation"] = json!({"pageable_ple":true,"file_bytes":w.ngram.mapped_bytes,
+            "prefetch":false,"mlock":false,"cgroup":"clean_file_guard_512MiB"});
+    }
+    if opt.disk_requested {
+        report["disk_cache"] = json!({"requested":true,"mode":"not_admitted"});
+    }
     let result = (|| {
         if opt.seqs > 2
             && (!name
@@ -53,7 +78,7 @@ pub(super) fn select(
             let mut cost = layout.cost_on(Some(name), batch)?;
             cost.keep = opt.placement.keep;
             let result =
-                cost.choose_reported(&w.model, s, count, &order, opt.depth.drafts() > 0, |a| {
+                cost.choose_prepared(plans, s, count, &order, opt.depth.drafts() > 0, |a| {
                     describe_layout(&mut report, layout, r.hot, batch);
                     describe_cost(&mut report, a, s, r.park, r.cache_limit);
                 });
@@ -78,6 +103,9 @@ pub(super) fn select(
         };
         describe_layout(&mut report, layout, r.hot, batch);
         describe_cost(&mut report, &a, s, r.park, r.cache_limit);
+        if opt.disk_requested {
+            describe_disk(&mut report, &a, s, opt.host_cache_budget);
+        }
         Ok(a)
     })();
     if let (Some(n), Some(b)) = (report["chunk"].as_u64(), report["batch"].as_u64()) {
@@ -142,6 +170,31 @@ pub(super) fn describe_cost(
             "vision_host":c.vision_host,"vision_ram":c.vision_ram,"device_keep":c.keep.bytes(),
             "driver_slack":engine::budget::DRIVER_SLACK,"cache_target":c.host_kv+c.checkpoints+c.park_target,
             "weight_reserve":c.reserve,"system_keep":c.host_keep});
+}
+
+pub(super) fn describe_disk(
+    report: &mut Value,
+    a: &Admission,
+    s: &Snapshot,
+    limit: Option<u64>,
+) -> u64 {
+    let d = a.disk_plan(s, limit);
+    let b = d.transfer;
+    let c = &a.cost;
+    let slot = engine::decode::checkpoint_capacity(1) / engine::decode::CKPT_SLOTS as u64;
+    report["need"]["host"] = json!(d.host_peak);
+    report["need"]["ram"] = json!(d.ram_peak);
+    report["buffers"]["cache_target"] = json!(d.cache_target);
+    report["disk_cache"] = json!({
+        "requested":true,"mode":if b.points==0 {"miss_budget"}else{"stream"},
+        "staging":b.staging,"points":b.points,"peak":b.peak,"available":d.room,
+        "minimum":slot+engine::decode::DISK_BLOCK,"checkpoint_slots":c.checkpoints/slot,
+        "park_target":c.park_target,"cache_target":d.cache_target,
+        "upload":2*engine::weights::STAGING,"serve":c.host_kv+c.checkpoints,
+        "park":c.host_kv+c.checkpoints+c.park_target,
+        "import_empty":c.host_kv+b.peak,"export_selected":c.host_kv+b.peak
+    });
+    d.cache_target
 }
 
 #[cfg(test)]

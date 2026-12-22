@@ -21,6 +21,10 @@ pub use types::GgmlType;
 
 mod model;
 pub use model::*;
+#[cfg(target_os = "linux")]
+mod mapped;
+#[cfg(target_os = "linux")]
+pub use mapped::MappingGuard;
 
 pub mod locate;
 
@@ -162,6 +166,8 @@ pub struct GgufFile {
     pub mmap: Arc<Mmap>,
     /// Handles for [`Model::read_at`], one per lane: each keeps its own read-ahead state.
     lanes: Vec<File>,
+    #[cfg(target_os = "linux")]
+    opened: std::fs::Metadata,
 }
 
 struct Reader<'a> {
@@ -235,6 +241,8 @@ impl GgufFile {
 
     fn read(path: PathBuf, shard: usize) -> Result<GgufFile> {
         let file = File::open(&path)?;
+        #[cfg(unix)]
+        let opened = file.metadata()?;
         // SAFETY: the model files are read-only inputs that are not modified while mapped.
         let mmap = unsafe { Mmap::map(&file)? };
         let mut lanes = vec![file];
@@ -243,7 +251,7 @@ impl GgufFile {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                let a = lanes[0].metadata()?;
+                let a = &opened;
                 let b = lane.metadata()?;
                 if (a.dev(), a.ino(), a.len()) != (b.dev(), b.ino(), b.len()) {
                     return bad("shard replaced while opening, retry with stable files");
@@ -320,6 +328,8 @@ impl GgufFile {
             data_offset,
             mmap: Arc::new(mmap),
             lanes,
+            #[cfg(target_os = "linux")]
+            opened,
         };
         for t in &f.tensors {
             if t.offset % alignment != 0 {
