@@ -76,6 +76,17 @@ impl Options {
             && std::env::var("AMD_H20_SIDE").as_deref() == Ok("1")
     }
 
+    // Explicit W12 may use a second seat or a loaded projector. A manual
+    // expert split is fixed even when the automatic planner is disabled.
+    pub(super) fn allow_wide(&self) -> bool {
+        matches!(self.seqs, 1 | 2)
+            && self.kv_q8
+            && self.host_expert_layers == 0
+            && !self.placement.enabled()
+            && self.depth.drafts() > 0
+            && self.suffix.is_some()
+    }
+
     pub(crate) fn solo_candidate(&self) -> bool {
         self.seqs == 1
             && self.kv_q8
@@ -147,6 +158,29 @@ mod tests {
         assert_eq!(options.request_depth(false, true, true), Depth::SERVING);
         assert_eq!(options.request_depth(false, false, false), Depth::SERVING);
         assert_eq!(options.request_depth(true, true, false), Depth::Off);
+    }
+
+    #[test]
+    fn wide_requires_unpinned_q8_speculation() {
+        let mut opt = Options::serving();
+        assert!(!opt.allow_wide());
+        opt.suffix = Some(spec::suffix::SuffixPolicy::auto([1, 2, 3, 4]));
+        for n in 1..=5 {
+            opt.seqs = n;
+            assert_eq!(opt.allow_wide(), n <= 2);
+        }
+        opt.seqs = 2;
+        opt.host_expert_layers = 1;
+        assert!(!opt.allow_wide());
+        opt.host_expert_layers = 0;
+        opt.placement.cap = Some(1024);
+        assert!(!opt.allow_wide());
+        opt.placement.cap = None;
+        opt.kv_q8 = false;
+        assert!(!opt.allow_wide());
+        opt.kv_q8 = true;
+        opt.depth = Depth::Off;
+        assert!(!opt.allow_wide());
     }
 
     #[test]

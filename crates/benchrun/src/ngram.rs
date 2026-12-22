@@ -46,12 +46,15 @@ pub(super) fn manifest(
 }
 
 fn check_server(server: &Value) -> Result<bool, String> {
-    if !matches!(server["source"].as_str(), Some("bundled" | "replacement"))
-        || !matches!(server["format"].as_str(), Some("IQ4_NL" | "BF16"))
-    {
-        return Err("server did not report a supported n-gram selection".into());
+    if !matches!(server["source"].as_str(), Some("bundled" | "replacement")) {
+        return Err("server did not report a supported n-gram source".into());
     }
-    let stride: u64 = if server["format"] == "BF16" { 256 } else { 72 };
+    let stride = match server["format"].as_str() {
+        Some("IQ4_NL") => 72,
+        Some("Q8_0") => 136,
+        Some("BF16") => 256,
+        _ => return Err("server did not report a supported n-gram format".into()),
+    };
     let bytes = model::ngram::ROWS * stride;
     if server["row_bytes"] != stride
         || server["bytes"] != bytes
@@ -119,4 +122,27 @@ fn endpoint_checks_alternate_tables_and_preserves_legacy_stock() {
     assert!(remote["path"].is_null());
     server["offset"] = json!(u64::MAX);
     assert!(manifest(&missing, None, &server).is_err());
+}
+
+#[test]
+fn format_controls_row_size_and_tensor_bounds() {
+    for (name, stride) in [
+        ("IQ4_NL", 72),
+        ("BF16", 256),
+        ("Q8_0", 136),
+        ("F16", 256),
+        ("Q5_1", 96),
+    ] {
+        let bytes = model::ngram::ROWS * stride;
+        let mut v = json!({"source":"replacement","format":name,"row_bytes":stride,"offset":128,
+          "bytes":bytes,"mapped_bytes":128+bytes,"primary_sha256":"a".repeat(64),
+          "file_sha256":"b".repeat(64),"payload_sha256":"c".repeat(64)});
+        assert_eq!(
+            check_server(&v).is_ok(),
+            !matches!(name, "F16" | "Q5_1"),
+            "{name}"
+        );
+        v["mapped_bytes"] = json!(127 + bytes);
+        assert!(check_server(&v).is_err());
+    }
 }

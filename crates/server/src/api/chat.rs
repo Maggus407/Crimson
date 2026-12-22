@@ -50,6 +50,8 @@ async fn chat_inner(
         images,
         image_tokens,
         thinking,
+        closed,
+        forced,
         continues,
         tools,
         call_seed,
@@ -91,8 +93,9 @@ async fn chat_inner(
     if let Some(s) = spans.filter(|_| side.is_none()) {
         s.commit();
     }
-    let think_budget = par.think_budget.filter(|_| thinking);
     let think_end = app.tok.token_id("</think>");
+    let think_budget = par.think_budget.filter(|_| thinking);
+    let diagnostic_budget = par.think_budget.filter(|_| thinking || closed);
     // The parser and the budget recognize a tool opener only when tools are enabled.
     let tool_id = tools.as_ref().and_then(|_| app.tok.token_id("<tool_call>"));
     // Greedy tool calls must be independent of which conversation ran last.
@@ -151,7 +154,7 @@ async fn chat_inner(
                     n,
                     end_id: think_end.unwrap_or(u32::MAX),
                     tool_id,
-                    forced: app.tok.encode("\n</think>\n\n", true),
+                    forced: forced.unwrap_or_else(|| app.tok.encode("\n</think>\n\n", true)),
                 }),
             },
             sink: Box::new(ChatSink {
@@ -164,7 +167,7 @@ async fn chat_inner(
                 _slot: slot.clone(),
                 finished: false,
                 reasoning_limit: think_end.map_or(0, |_| think_budget.unwrap_or(par.max_tokens)),
-                diagnostic: sink::diagnostic(&app, &request_id.0, think_budget, anthropic),
+                diagnostic: sink::diagnostic(&app, &request_id.0, diagnostic_budget, anthropic),
             }),
             cancel,
             queued: std::time::Instant::now(),

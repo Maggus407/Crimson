@@ -205,6 +205,7 @@ impl<'g> Decoder<'g> {
         let d = Decoder {
             mpos: mpos.map(Pending::commit),
             mpos_tail: (0, 0),
+            image_prompt: false,
             gpu,
             k: k.commit(),
             layers,

@@ -207,6 +207,7 @@ pub struct Decoder<'g> {
     mpos: Option<Buffer>,
     /// (cell, delta): every cell from `cell` on holds the text position `cell - delta` three times.
     mpos_tail: (u32, u32),
+    image_prompt: bool,
     step: Buffer,
     scratch: Arena,
     states: Arena,

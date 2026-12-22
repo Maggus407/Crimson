@@ -13,6 +13,11 @@ impl Decoder<'_> {
         self.mpos.is_some()
     }
 
+    // A one-row image may advance by exactly its cell count.
+    pub(crate) fn set_image_prompt(&mut self, present: bool) {
+        self.image_prompt = present;
+    }
+
     /// Sets the positions of the cells from `cell0` on: `pos` for the first `pos.len()` of them, and every
     /// later cell as text continuing at position `next`. Call it before those cells are decoded (and
     /// with `cell0` at a multiple of 4 when cells before it changed: a block's pooled key is rotated by

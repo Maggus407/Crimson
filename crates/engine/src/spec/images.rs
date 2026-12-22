@@ -131,6 +131,7 @@ impl<'a> Plan<'a> {
         if dec.vision() {
             // from the start of the block the first new cell belongs to (its pooled key)
             let (pos, next) = self.positions(np);
+            dec.set_image_prompt(!self.images.is_empty());
             dec.set_positions((start & !3) as u32, &pos[start & !3..], next);
         }
     }

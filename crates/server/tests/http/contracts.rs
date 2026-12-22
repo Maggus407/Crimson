@@ -498,3 +498,121 @@ mod diagnostics;
 
 #[path = "contracts/input.rs"]
 mod input;
+
+#[tokio::test]
+async fn zero_budget_counts_the_effective_prompt() {
+    let r = transport("ok");
+    let req = json!({"messages":user("hi"),"thinking_budget_tokens":0});
+    let suffix = r.app.tok.encode("\n</think>\n\n", true);
+    let (_, _, raw) = post(&r, "/v1/messages/count_tokens", req.clone()).await;
+    let count = serde_json::from_str::<Value>(&raw).unwrap()["input_tokens"].clone();
+    for path in [MESSAGES, CHAT] {
+        for stream in [false, true] {
+            let mut body = req.clone();
+            if path == CHAT && stream {
+                body["stream_options"] = json!({"include_usage":true});
+            }
+            let rows = answer(&r, path, body, stream).await;
+            let s = r.script.lock().unwrap();
+            let ids = s.prompts.last().unwrap();
+            assert!(ids.ends_with(&suffix));
+            assert_eq!(count, ids.len());
+            assert_eq!(*s.max_tokens.last().unwrap(), 4096 - ids.len());
+            if path == CHAT {
+                let usage = &rows.last().unwrap()["usage"];
+                assert_eq!(usage["prompt_tokens"], count);
+                assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 0);
+            } else {
+                let msg = if stream {
+                    &rows[0]["message"]
+                } else {
+                    &rows[0]
+                };
+                assert_eq!(msg["usage"]["input_tokens"], count);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn zero_budget_leaves_room_for_output() {
+    let r = transport("x");
+    let plain = json!({"messages":user("hi")});
+    let n = server::api::prepare(&r.app, &plain).unwrap().ids.len();
+    let s = r.app.tok.encode("\n</think>\n\n", true).len();
+    for extra in [s - 1, s, s + 1] {
+        let r = scripted(
+            fixture::model(),
+            n + extra,
+            "x",
+            Duration::from_secs(3),
+            None,
+            false,
+        );
+        for budget in [Value::Null, json!(1), json!(0)] {
+            let req =
+                json!({"messages":user("hi"),"thinking_budget_tokens":budget,"max_tokens":s+2});
+            let expected = if budget == 0 && extra > s { n + s } else { n };
+            for path in [CHAT, MESSAGES] {
+                for stream in [false, true] {
+                    answer(&r, path, req.clone(), stream).await;
+                    let script = r.script.lock().unwrap();
+                    assert_eq!(script.prompts.last().unwrap().len(), expected);
+                    assert_eq!(*script.max_tokens.last().unwrap(), n + extra - expected);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn strict_zero_budget_admission_counts_the_suffix() {
+    let n = 262145;
+    let r = scripted(
+        fixture::model(),
+        n,
+        "ok",
+        Duration::from_secs(3),
+        None,
+        false,
+    );
+    let mut req = json!({"messages":user("hi"),"thinking_budget_tokens":0});
+    let room = n - server::api::prepare(&r.app, &req).unwrap().ids.len();
+    for path in [CHAT, MESSAGES] {
+        for stream in [false, true] {
+            req["stream"] = json!(stream);
+            req["max_tokens"] = json!(room);
+            assert_eq!(post(&r, path, req.clone()).await.0, 200);
+            req["max_tokens"] = json!(room + 1);
+            assert_eq!(post(&r, path, req.clone()).await.0, 400);
+        }
+    }
+}
+
+#[tokio::test]
+async fn zero_budget_respects_template_controls_and_missing_end() {
+    let r = transport("ok");
+    let base = json!({"messages":user("hi"), "thinking_budget_tokens":0});
+    let missing = fixture::vocabulary(false, false);
+    let no_end = scripted(&missing, 4096, "x", Duration::from_secs(3), None, false);
+    let unchanged = server::api::prepare(&no_end.app, &base).unwrap();
+    assert!(unchanged.thinking && unchanged.prompt.ends_with("<think>"));
+    let disabled =
+        json!({"messages":user("hi"),"reasoning_effort":"off","thinking_budget_tokens":0});
+    let tool = json!({"messages":user("hi"),"thinking_budget_tokens":0,
+        "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+        "tool_choice":{"type":"function","function":{"name":"lookup"}}});
+    let continuation = json!({"messages":[{"role":"user","content":"hi"},
+        {"role":"assistant","content":"partial"}],"thinking_budget_tokens":0});
+    for mut body in [disabled, tool, continuation] {
+        let p = server::api::prepare(&r.app, &body).unwrap();
+        body["thinking_budget_tokens"] = json!(12);
+        assert_eq!(p.ids, server::api::prepare(&r.app, &body).unwrap().ids);
+    }
+    let follow = json!({"messages":[{"role":"user","content":"hi"},
+        {"role":"assistant","content":"ok"},{"role":"user","content":"next"}],
+        "thinking_budget_tokens":0});
+    let p = server::api::prepare(&r.app, &follow).unwrap();
+    assert_eq!(p.prompt.matches("</think>").count(), 1);
+    assert!(!p.thinking);
+}

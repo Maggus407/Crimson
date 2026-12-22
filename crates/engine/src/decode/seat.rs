@@ -30,6 +30,7 @@ pub(super) struct Seat<'g> {
     pub(super) slotbufs: Vec<Buffer>,
     pub(super) mpos: Option<Buffer>,
     mpos_tail: (u32, u32),
+    image_prompt: bool,
     tier: [tier::Tier; 2],
     slot_top: [u32; 2],
     /// `AttnKernels::shallow` and `topk_one` as its recordings were made.
@@ -156,6 +157,7 @@ impl<'g> Decoder<'g> {
             slotbufs: Vec::new(),
             mpos: None,
             mpos_tail: (0, 0),
+            image_prompt: false,
             tier: Default::default(),
             // the maps are emptied by the first submission
             slot_top: [u32::MAX; 2],
@@ -279,6 +281,7 @@ impl<'g> Decoder<'g> {
         swap(&mut self.slotbufs, &mut s.slotbufs);
         swap(&mut self.mpos, &mut s.mpos);
         swap(&mut self.mpos_tail, &mut s.mpos_tail);
+        swap(&mut self.image_prompt, &mut s.image_prompt);
         swap(&mut self.tier, &mut s.tier);
         swap(&mut self.slot_top, &mut s.slot_top);
         swap(&mut self.k.attn.shallow, &mut s.forms.0);
@@ -376,7 +379,10 @@ impl<'g> Decoder<'g> {
         self.seats[self.seat] = Some(s);
         self.seat = to;
         self.repoint(old);
-        // the expert log's windows are recorded on the sequence that was left
+        // wide and expert-log windows were recorded against the previous seat's buffers
+        if let Some(wide) = &mut self.wide {
+            wide.invalidate();
+        }
         self.elog_clear_cmds();
         if self.cmd.is_none() {
             self.rerecord()?;

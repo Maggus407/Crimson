@@ -18,6 +18,10 @@ pub(super) fn vision_model() -> Model {
 }
 
 fn build(vision: bool) -> Model {
+    vocabulary(vision, true)
+}
+
+pub(super) fn vocabulary(vision: bool, think_end: bool) -> Model {
     let mut b = b"GGUF".to_vec();
     b.extend(3u32.to_le_bytes());
     b.extend(0u64.to_le_bytes());
@@ -38,7 +42,7 @@ fn build(vision: bool) -> Model {
         "<|im_end|>",
         "<|endoftext|>",
         "<think>",
-        "</think>",
+        if think_end { "</think>" } else { "<unused>" },
         "<tool_call>",
         "</tool_call>",
         "<|im_start|>",
@@ -99,7 +103,10 @@ fn build(vision: bool) -> Model {
         b.extend(id.to_le_bytes());
     }
     b.resize(b.len().next_multiple_of(32), 0);
-    let path = std::env::temp_dir().join(format!("http-test-{vision}-{}.gguf", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "http-test-{vision}-{think_end}-{}.gguf",
+        std::process::id()
+    ));
     std::fs::File::create_new(&path)
         .and_then(|mut f| std::io::Write::write_all(&mut f, &b))
         .unwrap();

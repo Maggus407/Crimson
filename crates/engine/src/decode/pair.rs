@@ -176,6 +176,7 @@ impl<'g> Decoder<'g> {
         let other = self.pair.as_ref().expect("pair_on() first").other;
         let (na, nb) = (a.0.len(), b.0.len());
         let cols = na + nb;
+        wide::trace_verify("pair", self.seat, cols);
         assert!(
             na >= 1 && nb >= 1 && cols <= MAX_COLS,
             "{na} + {nb} columns"

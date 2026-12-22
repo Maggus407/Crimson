@@ -130,6 +130,8 @@ fn host_formats_are_confined_to_the_single_table_slot() {
         shard: 1,
     };
     assert!(verify::mismatch(&t).is_none());
+    t.ty = GgmlType::Q8_0;
+    assert!(verify::mismatch(&t).is_none());
     t.ty = GgmlType::BF16;
     assert!(verify::mismatch(&t).is_none());
     for shard in [0, 2] {
@@ -137,7 +139,7 @@ fn host_formats_are_confined_to_the_single_table_slot() {
         assert!(verify::mismatch(&t).is_some());
     }
     t.shard = 1;
-    for ty in [GgmlType::F16, GgmlType::Q5_1, GgmlType::Q8_0] {
+    for ty in [GgmlType::F16, GgmlType::Q5_1] {
         t.ty = ty;
         assert!(verify::mismatch(&t).is_some());
     }
@@ -256,7 +258,7 @@ fn a_valid_replacement_cannot_repair_invalid_base_shards() {
         (PAIR, vec![NAME, NAME], GgmlType::IQ4_NL, ROWS),
         (PAIR, vec!["wrong"], GgmlType::IQ4_NL, ROWS),
         (PAIR, vec![NAME], GgmlType::IQ4_NL, ROWS - 1),
-        (PAIR, vec![NAME], GgmlType::Q8_0, ROWS),
+        (PAIR, vec![NAME], GgmlType::Q5_1, ROWS),
         ([1, 3, 912], vec![NAME], GgmlType::IQ4_NL, ROWS),
         ([1, 2, 911], vec![NAME], GgmlType::IQ4_NL, ROWS),
     ] {
@@ -264,6 +266,44 @@ fn a_valid_replacement_cannot_repair_invalid_base_shards() {
         check();
     }
     fixture(second, PAIR, &[NAME], GgmlType::IQ4_NL, ROWS);
-    fixture(&other, STANDALONE, &[NAME], GgmlType::Q8_0, ROWS);
+    fixture(&other, STANDALONE, &[NAME], GgmlType::Q5_1, ROWS);
     check();
+}
+
+#[test]
+fn q8_replacement_reads_signed_blocks_through_the_last_row() {
+    let dir = Folder::new("q8");
+    let Some(first) = dir.first() else { return };
+    fixture(
+        &shard_paths(&first)[1],
+        PAIR,
+        &[NAME],
+        GgmlType::IQ4_NL,
+        ROWS,
+    );
+    let path = dir.0.join("table.gguf_file");
+    fixture(&path, STANDALONE, &[NAME], GgmlType::Q8_0, ROWS);
+    let mut f = File::options().write(true).open(&path).unwrap();
+    let size = f.metadata().unwrap().len();
+    for row in [0, ROWS - 1] {
+        f.seek(SeekFrom::Start(size - (ROWS - row) * 136)).unwrap();
+        for scale in [0x3800u16, 0x3c00, 0x4000, 0x4400] {
+            f.write_all(&scale.to_le_bytes()).unwrap();
+            f.write_all(&[if row == 0 { 3 } else { (-5i8) as u8 }; 32])
+                .unwrap();
+        }
+    }
+    {
+        let w = Weights::open_with_ngram(&first, Some(&path)).unwrap();
+        assert_eq!((w.ngram.row_bytes, w.ngram.bytes), (136, 21_760_487_424));
+        let ids = std::array::from_fn(|i| if i % 2 == 0 { 0 } else { ROWS - 1 });
+        for (i, &v) in ple::embedding(&w, &ids).iter().enumerate() {
+            assert_eq!(
+                v,
+                [0.5, 1., 2., 4.][i / 32 % 4] * if i / 128 % 2 == 0 { 3. } else { -5. }
+            );
+        }
+    }
+    f.set_len(size - 1).unwrap();
+    assert!(Weights::open_with_ngram(&first, Some(&path)).is_err());
 }

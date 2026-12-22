@@ -26,6 +26,33 @@ pub(super) fn mirror_cutoff(pos: u32, n: u32, hot: u32, first: u32, grain: u32) 
     last.next_multiple_of(grain).min(pos)
 }
 
+fn supported(seats: usize, q8: bool, name: &str) -> bool {
+    matches!(seats, 1 | 2)
+        && q8
+        && name
+            .split(" (")
+            .next()
+            .unwrap_or("")
+            .ends_with("RX 7900 XTX")
+}
+
+fn solo_text(pair: bool, image: bool, delta: u32) -> bool {
+    !pair && !image && delta == 0
+}
+
+fn discard<T>(windows: &mut [Option<T>], commits: &mut [Option<T>]) {
+    for entry in windows.iter_mut().chain(commits) {
+        *entry = None;
+    }
+}
+
+pub(super) fn trace_verify(kind: &str, seat: usize, cols: usize) {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE.get_or_init(|| std::env::var("CRIMSON_TRACE_VERIFY").as_deref() == Ok("1")) {
+        eprintln!("verify kind={kind} seat={seat} cols={cols}");
+    }
+}
+
 pub(super) struct Wide<'g> {
     pub buf: Buffer,
     pub step: Buffer,
@@ -36,8 +63,7 @@ pub(super) struct Wide<'g> {
 
 impl Wide<'_> {
     pub(super) fn invalidate(&mut self) {
-        self.windows = std::array::from_fn(|_| None);
-        self.commits = std::array::from_fn(|_| None);
+        discard(&mut self.windows, &mut self.commits);
     }
 
     pub(super) fn destroy(mut self, g: &Gpu) {
@@ -53,6 +79,7 @@ impl<'g> Decoder<'g> {
     pub fn verify_cols(&self) -> usize {
         if self.wide.is_some()
             && self.split.is_none()
+            && solo_text(self.pair.is_some(), self.image_prompt, self.mpos_tail.1)
             && self.elog.is_none()
             && self.skip.is_empty()
             && !self.k.hcf.shape.plain
@@ -68,38 +95,16 @@ impl<'g> Decoder<'g> {
     /// Allocation and device errors after admission remain fatal.
     pub fn try_wide_verify(&mut self, headroom: u64) -> Result<()> {
         let g = self.gpu;
-        if self.wide.is_some()
-            || self.seq_count() != 1
-            || self.vision()
-            || !self.kv_q8
-            || !g
-                .name
-                .split(" (")
-                .next()
-                .unwrap_or("")
-                .ends_with("RX 7900 XTX")
-        {
+        if self.wide.is_some() || !supported(self.seq_count(), self.kv_q8, &g.name) {
             return Ok(());
         }
         let (device, bar) = wide_verify_bytes();
         let shared = g.heap_index(Heap::Device)? == g.heap_index(Heap::Bar)?;
         let reserve = headroom.saturating_add(gpu::DEVICE_KEEP);
-        let budget = g
-            .check_budget(Heap::Device, device + if shared { bar } else { 0 }, reserve)
-            .and_then(|_| {
-                if shared {
-                    Ok(())
-                } else {
-                    g.check_budget(Heap::Bar, bar, 0)
-                }
-            });
-        match budget {
-            Ok(()) => {}
-            Err(e @ gpu::Error::OutOfBudget { .. }) => {
-                eprintln!("engine: using four-column verification: {e}");
-                return Ok(());
-            }
-            Err(e) => return Err(e),
+        if !fits(shared, device, bar, reserve, |heap, need, keep| {
+            g.check_budget(heap, need, keep)
+        })? {
+            return Ok(());
         }
         let buf = crate::pending::buffer(g, Heap::Device, device)?;
         let step = crate::pending::buffer(g, Heap::Bar, bar)?;
@@ -199,4 +204,99 @@ impl<'g> Decoder<'g> {
 
 fn output(col: usize) -> usize {
     OUT as usize + col * STEP_WIN_OUT_STRIDE as usize
+}
+
+#[test]
+fn solo_after_pair_or_abort_requires_clean_text_positions() {
+    for n in 1..=5 {
+        assert_eq!(
+            supported(n, true, "AMD Radeon RX 7900 XTX (RADV NAVI31)"),
+            n <= 2
+        );
+    }
+    assert!(!supported(2, false, "RX 7900 XTX"));
+    assert!(!supported(1, true, "RX 7900 XT"));
+    for (pair, image, delta, allowed) in [
+        (false, false, 0, true),
+        (true, false, 0, false),
+        (false, false, 0, true),
+        (false, true, 0, false),
+        (false, true, 80, false),
+        (false, false, 80, false),
+        (false, false, 0, true),
+    ] {
+        assert_eq!(solo_text(pair, image, delta), allowed);
+    }
+}
+
+#[test]
+fn seat_changes_drop_both_recordings() {
+    let mut windows = [None; 8];
+    let mut commits = [None; 2];
+    for seat in ['A', 'B', 'A'] {
+        assert!(windows.iter().chain(&commits).all(Option::is_none));
+        windows.fill(Some(seat));
+        commits.fill(Some(seat));
+        discard(&mut windows, &mut commits);
+    }
+}
+
+fn fits(
+    shared: bool,
+    device: u64,
+    bar: u64,
+    reserve: u64,
+    check: impl Fn(Heap, u64, u64) -> std::result::Result<(), gpu::Error>,
+) -> Result<bool> {
+    let budget =
+        check(Heap::Device, device + if shared { bar } else { 0 }, reserve).and_then(|_| {
+            if shared {
+                Ok(())
+            } else {
+                check(Heap::Bar, bar, 0)
+            }
+        });
+    match budget {
+        Ok(()) => Ok(true),
+        Err(e @ gpu::Error::OutOfBudget { .. }) => {
+            eprintln!("engine: using four-column verification: {e}");
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[test]
+fn budget_shortfall_falls_back_but_device_errors_propagate() {
+    for (shared, vram, bar, ok) in [
+        (true, 15, 0, true),
+        (true, 14, 0, false),
+        (false, 13, 2, true),
+        (false, 12, 2, false),
+        (false, 13, 1, false),
+    ] {
+        assert_eq!(
+            fits(shared, 10, 2, 3, |heap, bytes, reserve| {
+                let free = if matches!(heap, Heap::Device) {
+                    vram
+                } else {
+                    bar
+                };
+                let need = bytes + reserve;
+                if need <= free {
+                    Ok(())
+                } else {
+                    Err(gpu::Error::OutOfBudget { heap, need, free })
+                }
+            })
+            .unwrap(),
+            ok
+        );
+    }
+    assert!(matches!(
+        fits(false, 10, 2, 3, |_, _, _| Err(gpu::Error::DeviceLost(
+            "test".into()
+        ))),
+        Err(gpu::Error::DeviceLost(_))
+    ));
 }

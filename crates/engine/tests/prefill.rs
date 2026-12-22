@@ -7,6 +7,8 @@
 //!
 //! `cargo test -p engine --release --test prefill -- --ignored --nocapture --test-threads=1`
 
+#[path = "../examples/q91b/normalizer.rs"]
+mod normalizer;
 #[path = "support/placement.rs"]
 mod placement;
 
@@ -1110,7 +1112,13 @@ fn vs_llama_dump() {
         engine::decode::prefill_format().name(),
         engine::decode::pf_max()
     );
-    let mut c = setup(1);
+    // Explicit, test-only override. Never inherit a serving profile in a reference run.
+    let table = std::env::var_os("Q91B_NGRAM").map(std::path::PathBuf::from);
+    let mut c = Ctx {
+        w: model::Weights::open_with_ngram(benchrun::default_model(), table.as_deref()).unwrap(),
+        ids: Vec::new(),
+    };
+    println!("{sys}: {}", c.w.ngram);
     let vocab = c.w.cfg.vocab;
     let mut g = Gpu::new().unwrap();
     let (dw, _) = placement::load(&mut g, &c.w.model);
@@ -1151,6 +1159,26 @@ fn vs_llama_dump() {
         }
         let dir = root.join(&corpus).join(format!("{sys}.{name}"));
         std::fs::create_dir_all(&dir).unwrap();
+        // A PLE comparison needs one true-token loss per position, not a
+        // vocabulary-sized dump. Keep the existing dump format untouched.
+        if std::env::var("Q91B_NLL_ONLY").as_deref() == Ok("1") {
+            let mut out =
+                std::io::BufWriter::new(std::fs::File::create_new(dir.join("nll.tsv")).unwrap());
+            for pos in first..first + count {
+                dec.step(c.ids[pos], pos as u32, &c.ple(pos), &greedy)
+                    .unwrap();
+                let logits = dec.logits().unwrap();
+                let target = c.ids[pos + 1] as usize;
+                let nll = normalizer::log_partition(logits.as_ref()) - logits[target] as f64;
+                writeln!(out, "{pos}\t{target}\t{nll}").unwrap();
+            }
+            out.flush().unwrap();
+            println!(
+                "{name}: {count} losses for {sys} in {:.1} s",
+                t0.elapsed().as_secs_f64()
+            );
+            continue;
+        }
         let mut f = std::io::BufWriter::new(std::fs::File::create(dir.join("logits.bin")).unwrap());
         f.write_all(b"TDMP").unwrap();
         for v in [1u32, 0, 4] {

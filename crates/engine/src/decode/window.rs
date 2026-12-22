@@ -256,6 +256,7 @@ impl<'g> Decoder<'g> {
         params: &[SampleParams],
     ) -> Result<(Vec<Pick>, Option<gpu::Timings>)> {
         assert_eq!(params.len(), toks.len());
+        wide::trace_verify("solo", self.seat, toks.len());
         if toks.len() > MAX_COLS {
             return self.wide_run(toks, pos, ples, params);
         }

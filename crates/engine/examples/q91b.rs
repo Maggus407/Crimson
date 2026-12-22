@@ -31,6 +31,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "q91b/gate.rs"]
 mod gate;
+#[path = "q91b/normalizer.rs"]
+mod normalizer;
 
 pub fn root() -> PathBuf {
     std::env::var_os("Q91B_ROOT")
@@ -93,9 +95,7 @@ impl Sys {
 
 /// log-probabilities, argmax, top-2 margin in logits
 fn stats(l: &[f32]) -> (Vec<f64>, usize, f64) {
-    assert!(l.iter().all(|v| v.is_finite()), "non-finite logits");
-    let m = l.iter().cloned().fold(f32::MIN, f32::max) as f64;
-    let z: f64 = l.iter().map(|&v| (v as f64 - m).exp()).sum::<f64>().ln() + m;
+    let z = normalizer::log_partition(l);
     let lp: Vec<f64> = l.iter().map(|&v| v as f64 - z).collect();
     let a = (0..l.len()).max_by(|&i, &j| l[i].total_cmp(&l[j])).unwrap();
     let b = (0..l.len())

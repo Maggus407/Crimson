@@ -18,6 +18,8 @@ pub struct Prepared {
     pub ids: Vec<u32>,
     /// The prompt ends inside the reasoning.
     pub thinking: bool,
+    pub(super) closed: bool,
+    pub(super) forced: Option<Vec<u32>>,
     /// Thinking is on for this request (picks the sampling defaults).
     pub think_mode: bool,
     /// The prompt ends in text of the final assistant message, which the answer continues.
@@ -49,7 +51,32 @@ pub(super) fn tokenize_request(
         None | Some(Value::Bool(true) | Value::Null) => app.prompt_tokens.as_ref(),
         _ => None,
     };
-    prepare_with(app, req, generation, |input| input.encode(&app.tok, cache))
+    let mut p = prepare_with(app, req, generation, |input| input.encode(&app.tok, cache))?;
+    // The cache owns only the rendered prefix. Append outside its pending spans,
+    // before output admission, diagnostics, usage and counting diverge.
+    if p.thinking
+        && !p.continues
+        && p.call_seed.is_none()
+        && req.get("h20_side").is_none()
+        && app.tok.token_id("</think>").is_some()
+        && think_budget(req, app.reasoning_budget, usize::MAX).map_err(ApiError::bad)? == Some(0)
+    {
+        let suffix = "\n</think>\n\n";
+        let forced = app.tok.encode(suffix, true);
+        if p.ids
+            .len()
+            .checked_add(forced.len())
+            .is_some_and(|n| n < app.ctx)
+        {
+            p.ids.extend(forced);
+            p.prompt.push_str(suffix);
+            p.thinking = false;
+            p.closed = true;
+        } else {
+            p.forced = Some(forced);
+        }
+    }
+    Ok(p)
 }
 
 pub(super) fn render_prompt(app: &App, req: &Value) -> Result<Value, ApiError> {
@@ -158,6 +185,8 @@ fn prepare_with(
         image_tokens,
         thinking,
         think_mode,
+        closed: false,
+        forced: None,
         continues,
         tools: tools.as_ref().and_then(ToolTypes::from_tools),
         call_seed,
