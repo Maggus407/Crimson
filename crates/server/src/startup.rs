@@ -168,7 +168,7 @@ fn start_app(
         }
         app.config["native_checkpoint"] = serde_json::json!(opt.snapshot.is_some());
     }
-    opt.disk = flags.disk(&opt, &w, &app.config);
+    opt.disk = flags.disk(&opt, &w);
     opt.disk_requested = opt.disk.is_some();
     if flag("--disk-cache") {
         app.config["disk_cache_enabled"] = serde_json::json!(opt.disk_requested);
