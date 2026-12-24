@@ -312,9 +312,8 @@ fn sha256_file_and_range_in(
     }
 }
 
-/// Read both digests directly from the current mapping in one pass. Persistence
-/// needs a fresh content identity even when benchmark metadata is available.
-pub fn sha256_mapped_and_range(bytes: &[u8], offset: usize, len: usize) -> (String, String) {
+/// Read both digests from the mapping in one pass.
+fn sha256_mapped_and_range(bytes: &[u8], offset: usize, len: usize) -> (String, String) {
     let (header, rest) = bytes.split_at(offset);
     let (data, trailer) = rest.split_at(len);
     let mut whole = Sha256::new().chain_update(header);

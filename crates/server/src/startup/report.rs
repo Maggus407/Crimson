@@ -28,11 +28,7 @@ impl Resolved {
         let flag = |k: &str| flags.flag(k);
         let arg = |k: &str| flags.arg(k);
         let exe = std::env::current_exe().ok();
-        let hash = flag("--hash-weights").then_some(if opt.disk_requested {
-            profile::WeightHashes::Mapped
-        } else {
-            profile::WeightHashes::Benchmark
-        });
+        let hash = flag("--hash-weights");
 
         app.set_slot_capacity(opt.seqs);
         app.config = serde_json::json!({
