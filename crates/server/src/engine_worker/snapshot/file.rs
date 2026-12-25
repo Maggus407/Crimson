@@ -189,6 +189,7 @@ mod tests {
     use super::*;
     #[test]
     fn exact_prefix_and_complete_payload_or_miss() {
+        let _no_spawn = crate::engine_worker::tests::SPAWN.read().unwrap();
         let dir = std::env::temp_dir().join(format!("h09-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("native.ckpt");
@@ -247,6 +248,7 @@ mod tests {
 
 #[test]
 fn independent_file_and_context_bounds() {
+    let _no_spawn = crate::engine_worker::tests::SPAWN.read().unwrap();
     // Includes both fixed fields, IDs, plan and digest.
     let overhead = HEADER + 4 * (10 + 2) + 32;
     let old = 4_u64 << 30;
