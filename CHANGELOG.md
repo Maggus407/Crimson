@@ -5,6 +5,10 @@ what changes for someone who uses the engine.
 
 ## Unreleased
 
+- On the RX 7900 XTX, eligible text requests now use twelve-column verification
+  automatically with `--mmproj`. Image requests and loads with insufficient free VRAM
+  keep four columns. Thanks to [yzxzyz for reporting this](https://github.com/Maggus407/Crimson/issues/31).
+
 - Linux servers can keep conversations across restarts and unloads with `--disk-cache DIR`.
   This opt-in feature is based on [PR #25 by yzxzyz](https://github.com/Maggus407/Crimson/pull/25).
   The v3 format checks compatibility with the loaded decoder and verifies payload blocks
