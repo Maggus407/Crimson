@@ -317,7 +317,7 @@ up to three MTP drafts, a draft bridge and longer source matches. The fallback u
 four columns and two drafts. Explicit speculation flags or environment settings retain
 manual control. See [solo decoding and file edits](solo-edits.md) for the selection rules,
 the pre-load report and the effective settings after load.
-Vision stays opt-in with `--mmproj`.
+With `--mmproj`, text requests still qualify after loading the projector. Image requests use four columns.
 
 Each flag overrides one setting. For example, `--ctx 65536` selects F16 K/V and F16
 prefill automatically. Adding `--kv q8` keeps F16 prefill.

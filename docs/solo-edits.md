@@ -3,7 +3,10 @@
 ## Automatic selection
 
 On an RX 7900 XTX, start the server without speculation flags to use the new default.
-The server tries the twelve-column verifier after allocating the model and prefill buffers.
+The server tries the twelve-column verifier after allocating the model, prefill buffers
+and optional vision tower. With `--mmproj`, text requests still qualify. Requests containing
+images use four columns, including cached images. The next text request can use twelve again.
+The extra buffers must fit above both the device reserve and `--vision-reserve`.
 It requires one text sequence, Q8 KV, a standard context through 262,144 tokens, no side worker
 or host expert layers, and no fixed placement plan. The decoder checks device and BAR memory
 before allocating the extra buffers. Other hardware and insufficient headroom keep the

@@ -506,6 +506,13 @@ fn automatic_solo_is_only_a_candidate_until_load_and_respects_pins() {
     let custom = config(dir.server().args(["--margins", "0.25,0.75"]));
     assert!(custom.get("solo_policy").is_none());
     assert_eq!(custom["margins"], serde_json::json!([0.25, 0.75]));
+    if let Some(path) = locate::mmproj().and_then(|p| std::path::absolute(p).ok()) {
+        let mut vision = dir.server();
+        vision.arg("--mmproj").arg(path);
+        assert_eq!(config(&mut vision)["solo_policy"], "auto");
+        let pinned = config(vision.env("CRIMSON_W12", "0"));
+        assert!(pinned.get("solo_policy").is_none());
+    }
     let disabled = config(dir.server().env("CRIMSON_W12", "0"));
     assert!(disabled.get("solo_policy").is_none());
     assert_eq!(disabled["spec_depth"], 2);

@@ -240,10 +240,22 @@ fn session(
     if bulk {
         result = dec.prefill_alloc().map_err(failure);
     }
+    // the tower's scratch is the prefill scratch: after it exists
+    let mut tower: Option<Tower> = None;
+    if let (Ok(()), Some(v)) = (&result, &opt.vision) {
+        match Tower::load(g, &dec, v, opt.disk.is_some()) {
+            Ok(t) => tower = Some(t),
+            Err(e) => result = Err(e),
+        }
+    }
     if result.is_ok() && (opt.auto_solo || std::env::var("CRIMSON_W12").as_deref() == Ok("1")) {
         // Never expand a fixed admission plan after it has passed.
         if bulk && opt.allow_wide() {
-            result = dec.try_wide_verify(private).map_err(failure);
+            // The projector has first claim on VRAM. Keep its reserve intact
+            // even when all its weights fit and there is room left for W12.
+            let reserve = opt.vision.as_ref().map_or(0, |v| v.reserve);
+            let extra = private.max(reserve.saturating_sub(g.device_keep()));
+            result = dec.try_wide_verify(extra).map_err(failure);
         }
         eprintln!("engine: solo verify width {}", dec.verify_cols());
     }
@@ -254,14 +266,6 @@ fn session(
         && opt.depth.drafts() == 2
     {
         result = dec.configure_expert_replica(&dw).map_err(failure);
-    }
-    // the tower's scratch is the prefill scratch: after it exists
-    let mut tower: Option<Tower> = None;
-    if let (Ok(()), Some(v)) = (&result, &opt.vision) {
-        match Tower::load(g, &dec, v, opt.disk.is_some()) {
-            Ok(t) => tower = Some(t),
-            Err(e) => result = Err(e),
-        }
     }
     let mut sess = Session::for_decoder(&dec);
     sess.set_park_budget(setup.park);

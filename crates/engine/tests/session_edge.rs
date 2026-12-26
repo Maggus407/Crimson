@@ -1139,3 +1139,42 @@ fn two_resident() {
     dw.free(&g);
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// The server chooses depth before the new prompt installs its M-RoPE positions.
+#[test]
+#[ignore = "needs the local XTX and model"]
+fn wide_solo_across_image_requests() {
+    use engine::decode::{MAX_COLS, MAX_VERIFY_COLS};
+    let r = Rig::new();
+    let g = Gpu::new().unwrap();
+    let (dw, _) = load(&g, &r.w.model, 1 << 30).unwrap();
+    let mut dec = r.decoder(&g, &dw, true);
+    let mut sess = Session::default();
+    dec.prefill_alloc().unwrap();
+    dec.try_wide_verify(u64::MAX).unwrap();
+    assert_eq!(dec.prompt_verify_cols(false), MAX_COLS);
+    dec.try_wide_verify(0).unwrap();
+    let text = r.chat("Name three colours.");
+    let prompt = with_image(&text, 4, 8, &text[4..]);
+    let rows = vec![0.0; 8 * 2048];
+    // One row has no position offset. Two rows leave an offset for the next turn.
+    for grid in [Grid { nx: 8, ny: 1 }, Grid { nx: 4, ny: 2 }] {
+        let images = [ImageCells {
+            at: 4,
+            grid,
+            id: 1,
+            rows: &rows,
+        }];
+        for _ in 0..2 {
+            assert_eq!(dec.prompt_verify_cols(true), MAX_COLS);
+            r.go(&mut dec, &mut sess, &prompt, &images, 4, 0);
+            assert_eq!(dec.verify_cols(), MAX_COLS);
+        }
+        assert_eq!(dec.prompt_verify_cols(false), MAX_VERIFY_COLS);
+        r.go(&mut dec, &mut sess, &text, &[], 4, 0);
+        assert_eq!(dec.verify_cols(), MAX_VERIFY_COLS);
+    }
+    sess.destroy(&mut dec);
+    dec.destroy();
+    dw.free(&g);
+}

@@ -79,7 +79,7 @@ impl Options {
             && std::env::var("AMD_H20_SIDE").as_deref() == Ok("1")
     }
 
-    // Explicit W12 may use a second seat or a loaded projector. A manual
+    // Explicit W12 may also use a second seat. A manual
     // expert split is fixed even when the automatic planner is disabled.
     pub(super) fn allow_wide(&self) -> bool {
         matches!(self.seqs, 1 | 2)
@@ -91,12 +91,9 @@ impl Options {
     }
 
     pub(crate) fn solo_candidate(&self) -> bool {
-        self.seqs == 1
-            && self.kv_q8
+        self.allow_wide()
+            && self.seqs == 1
             && self.ctx <= 262144
-            && self.host_expert_layers == 0
-            && !self.placement.enabled()
-            && self.vision.is_none()
             && !self.side_enabled()
             && self.depth == spec::Depth::SERVING
             && self.suffix.is_some_and(|s| s.marks.is_some())
@@ -186,6 +183,23 @@ mod tests {
         opt.kv_q8 = true;
         opt.depth = Depth::Off;
         assert!(!opt.allow_wide());
+    }
+
+    #[test]
+    fn projector_allows_auto_solo_only_for_eligible_profiles() {
+        let mut opt = Options::serving();
+        opt.vision = Some(crate::tower::VisionOptions {
+            mmproj: "projector.gguf".into(),
+            max_tokens: 1024,
+            reserve: 4000 << 20,
+        });
+        opt.suffix = Some(spec::suffix::SuffixPolicy::auto([1, 2, 3, 4]));
+        assert!(opt.solo_candidate());
+        opt.seqs = 2;
+        assert!(!opt.solo_candidate());
+        opt.seqs = 1;
+        opt.placement.cap = Some(1024);
+        assert!(!opt.solo_candidate());
     }
 
     #[test]

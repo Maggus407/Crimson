@@ -261,7 +261,8 @@ impl<'w> Run<'w> {
         }
         let side = inp.req.side().is_some();
         let stops = self.sink.as_ref().unwrap().has_stop_strings();
-        let wide = opt.auto_solo && shop.dec.verify_cols() == engine::decode::MAX_VERIFY_COLS;
+        let wide = opt.auto_solo
+            && shop.dec.prompt_verify_cols(!cells.is_empty()) == engine::decode::MAX_VERIFY_COLS;
         let cfg = Settings {
             n,
             depth: opt.request_depth(side, wide, stops),

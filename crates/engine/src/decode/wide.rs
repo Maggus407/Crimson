@@ -77,9 +77,19 @@ impl<'g> Decoder<'g> {
     /// Maximum width available to this solo generation. Paired, quiet,
     /// diagnostic and plain-mixer windows retain their original contract.
     pub fn verify_cols(&self) -> usize {
+        self.cols_for(self.image_prompt, self.mpos_tail.1)
+    }
+
+    /// Before prompt placement, the live image flag and M-RoPE offset still
+    /// belong to the previous request. A new text prompt resets both.
+    pub fn prompt_verify_cols(&self, has_images: bool) -> usize {
+        self.cols_for(has_images, 0)
+    }
+
+    fn cols_for(&self, image: bool, delta: u32) -> usize {
         if self.wide.is_some()
             && self.split.is_none()
-            && solo_text(self.pair.is_some(), self.image_prompt, self.mpos_tail.1)
+            && solo_text(self.pair.is_some(), image, delta)
             && self.elog.is_none()
             && self.skip.is_empty()
             && !self.k.hcf.shape.plain
@@ -100,7 +110,7 @@ impl<'g> Decoder<'g> {
         }
         let (device, bar) = wide_verify_bytes();
         let shared = g.heap_index(Heap::Device)? == g.heap_index(Heap::Bar)?;
-        let reserve = headroom.saturating_add(gpu::DEVICE_KEEP);
+        let reserve = headroom.saturating_add(g.device_keep());
         if !fits(shared, device, bar, reserve, |heap, need, keep| {
             g.check_budget(heap, need, keep)
         })? {

@@ -57,7 +57,7 @@ impl Tower {
             )));
         }
         // Weight tiles on the card as far as the free heap goes beyond the reserve (TODO V11): the
-        // decoder has allocated everything it ever will, so what is free now stays free of the engine.
+        // optional wide verifier checks the remaining budget after the tower loads.
         // A failure leaves the tower streaming everything.
         let free = g.budget(Heap::Device).map_or(0, |b| b.free());
         let budget = free.saturating_sub(opt.reserve.max(g.device_keep()));
