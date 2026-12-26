@@ -25,8 +25,17 @@ impl Temp {
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         Self(dir)
     }
+    /// A child process that another test starts holds our lock between its fork and its exec.
     fn open(&self) -> Directory {
-        Directory::open(self.0.clone()).unwrap()
+        for _ in 0..200 {
+            match Directory::open(self.0.clone()) {
+                Err(e) if e.get_ref().is_some_and(|e| e.is::<fs::TryLockError>()) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                d => return d.unwrap(),
+            }
+        }
+        panic!("the lock is still held after a second");
     }
 }
 impl Drop for Temp {
@@ -184,11 +193,11 @@ fn r07_full_mapped_shards_detect_changed_tail() {
     let mut f = File::create_new(&path).unwrap();
     f.set_len(2 << 20).unwrap();
     let m = f.metadata().unwrap().modified().unwrap();
-    let before = identity::shard(&fs::read(&path).unwrap());
+    let before = identity::shard(&fs::read(&path).unwrap()).unwrap();
     f.seek(SeekFrom::Start(1 << 20)).unwrap();
     f.write_all(&[1]).unwrap();
     f.set_modified(m).unwrap();
-    assert_ne!(before, identity::shard(&fs::read(&path).unwrap()));
+    assert_ne!(before, identity::shard(&fs::read(&path).unwrap()).unwrap());
 }
 #[test]
 fn r09_similar_branches_and_distinct_points_survive() {

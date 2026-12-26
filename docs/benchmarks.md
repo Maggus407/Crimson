@@ -279,9 +279,9 @@ The server reports the table's source, format, row size, payload size, offset
 and mapping size in `--print-config` and `/v1/models` under `meta.engine.ngram`.
 The latter omits filesystem paths. Add `--hash-weights` on the **server** to
 record SHA-256 digests of the primary file, selected table file and table payload.
-When conversation persistence is active, the server reads the mapped weights
-directly for its disk-cache identity. For ordinary benchmark runs, the server
-shares `~/.cache/amd-engine/sha256.json` with `benchrun`. A digest is
+The disk cache does not use these digests and always reads the mapped weights
+for its own identity. For the reported digests, the server shares
+`~/.cache/amd-engine/sha256.json` with `benchrun`. A digest is
 reused only while the path and file identity (size, mtime, and on Unix device,
 inode and ctime) are unchanged. Run `bench-env` once to fill the cache for all
 three values; a later fresh server then reports them without re-reading the
