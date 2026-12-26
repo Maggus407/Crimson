@@ -54,6 +54,7 @@ fn interrupted_real_export_keeps_previous_conversation() {
             let mut i = Index::scan(&d, CAP, KEY).unwrap();
             assert_eq!(save(&d, &mut i, 1, CAP, SystemTime::now()).reason, "saved");
         }
+        let no_open_checkpoint = crate::engine_worker::tests::SPAWN.write().unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture", "--test-threads=1"])
             .env(PHASE, count.to_string())
@@ -61,6 +62,7 @@ fn interrupted_real_export_keeps_previous_conversation() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        drop(no_open_checkpoint);
         let marker = format!("PR25: pending {count}");
         let ready = BufReader::new(child.stdout.take().unwrap())
             .lines()
