@@ -251,8 +251,10 @@ additional reuse. An identical prompt still needs a final input token.
   space beyond that quota. A long Q8 conversation costs about 12.7 kB per
   token plus up to six checkpoints of about 66 MB each. F16 needs more.
   Plan free space for both old and new files and the rest of the system.
-* A cold start checks full model and active table contents, which can add
-  substantial startup time. The executable, physical Vulkan adapter and driver,
+* Each start hashes all mapped model and table bytes in parallel. This changes
+  the cache key, so conversations saved with the previous serial hash are skipped.
+  With `--hash-weights`, a reporting cache miss can cause a second read.
+  The executable, physical Vulkan adapter and driver,
   projector, actual kernel selection, placement and cache layout determine
   compatibility. A different profile can coexist until quota eviction. Old
   versions are skipped. A SHA-256 checksum covers each 4 MiB block and its

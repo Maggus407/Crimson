@@ -3,7 +3,14 @@
 Measurements and the history of every subsystem are in `TODO.md` and `TODO-history.md`; this file lists
 what changes for someone who uses the engine.
 
-## Unreleased
+## 0.3.1
+
+- On Linux, `--disk-cache` now hashes model shards in parallel at startup.
+  The new cache key skips conversations saved with the previous hash.
+  When combined with `--hash-weights`, a reporting cache miss can cause
+  a second read of the weights. Thanks to @yzxzyz for #30.
+- Fixed intermittent checkpoint and disk-cache test failures when the
+  crash test started a child process. Thanks to @yzxzyz for #32.
 
 - Select the Radeon AI PRO R9700 on RADV GFX1201 with `--device` to
   use V7 prefill automatically. When memory permits, the server uses

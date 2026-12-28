@@ -59,6 +59,8 @@ fn best(d: &Directory, i: &mut Index, id: u32) -> Option<store::Candidate> {
 
 #[test]
 fn r01_profiles_survive_roundtrip_and_same_adapter_keeps_key() {
+    // A fork between open and drop would keep the directory locked on reopen.
+    let no_spawn = crate::engine_worker::tests::SPAWN.read().unwrap();
     let t = Temp::new();
     let d = t.open();
     let mut i = Index::scan(&d, CAP, KEY).unwrap();
@@ -68,6 +70,7 @@ fn r01_profiles_survive_roundtrip_and_same_adapter_keeps_key() {
         "duplicate"
     );
     drop(d);
+    drop(no_spawn);
     let d = t.open();
     let mut other = Index::scan(&d, CAP, [0; 32]).unwrap();
     assert!(other.incompatible);
@@ -184,11 +187,15 @@ fn r07_full_mapped_shards_detect_changed_tail() {
     let mut f = File::create_new(&path).unwrap();
     f.set_len(2 << 20).unwrap();
     let m = f.metadata().unwrap().modified().unwrap();
-    let before = identity::shard(&fs::read(&path).unwrap());
-    f.seek(SeekFrom::Start(1 << 20)).unwrap();
+    let before = identity::shard(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        before,
+        crate::engine_worker::snapshot::fingerprint(&fs::read(&path).unwrap(), 1).unwrap()
+    );
+    f.seek(SeekFrom::Start((2 << 20) - 1)).unwrap();
     f.write_all(&[1]).unwrap();
     f.set_modified(m).unwrap();
-    assert_ne!(before, identity::shard(&fs::read(&path).unwrap()));
+    assert_ne!(before, identity::shard(&fs::read(&path).unwrap()).unwrap());
 }
 #[test]
 fn r09_similar_branches_and_distinct_points_survive() {

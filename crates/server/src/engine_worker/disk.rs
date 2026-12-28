@@ -51,12 +51,7 @@ pub(crate) fn unsupported(opt: &Options, native: bool) -> Option<&'static str> {
 }
 
 impl Disk {
-    pub(crate) fn open(
-        path: PathBuf,
-        max: u64,
-        w: &model::Weights,
-        config: &Value,
-    ) -> io::Result<Self> {
+    pub(crate) fn open(path: PathBuf, max: u64, w: &model::Weights) -> io::Result<Self> {
         let dir = directory::Directory::open(path)?;
         let mappings = w
             .model
@@ -65,7 +60,7 @@ impl Disk {
             .map(|f| f.mapping_guard())
             .collect::<io::Result<Vec<_>>>()?;
         let t = Instant::now();
-        let model = identity::model(w, config)?;
+        let model = identity::model(w)?;
         if !mappings.iter().all(|m| m.unchanged()) {
             return Err(io::Error::other("weights changed during identification"));
         }

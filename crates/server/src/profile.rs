@@ -39,49 +39,34 @@ pub fn select(
     Ok((Arc::new(w), options, mtp))
 }
 
-/// The disk-cache key may reuse reporting digests only when this process
-/// computed them from the mapped files. Benchmark metadata alone is insufficient.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WeightHashes {
-    Benchmark,
-    Mapped,
-}
-
-impl WeightHashes {
-    fn file(self, file: &model::gguf::GgufFile) -> String {
-        if self == Self::Mapped {
-            return sha256(&file.mmap);
-        }
-        let metadata = file.opened_metadata().ok();
-        model::hash::sha256_bytes(&file.path, metadata.as_ref(), &file.mmap)
-    }
+/// SHA-256 for reports only, cached by file identity. The disk cache hashes the mapping itself.
+fn file_sha256(file: &model::gguf::GgufFile) -> String {
+    let metadata = file.opened_metadata().ok();
+    model::hash::sha256_bytes(&file.path, metadata.as_ref(), &file.mmap)
 }
 
 /// Path-free metadata for --print-config and /v1/models.
-pub(crate) fn ngram(w: &Weights, hash: Option<WeightHashes>) -> Value {
+pub(crate) fn ngram(w: &Weights, hash: bool) -> Value {
     let t = w.ngram;
     let mut value = json!({
         "source": t.source(), "format": t.format.name(), "row_bytes": t.row_bytes,
         "bytes": t.bytes, "offset": t.offset, "mapped_bytes": t.mapped_bytes,
     });
-    if let Some(policy) = hash {
+    if hash {
         eprintln!("crimson-server: hashing primary weights and selected host table");
-        value["primary_sha256"] = json!(policy.file(&w.model.files[0]));
+        value["primary_sha256"] = json!(file_sha256(&w.model.files[0]));
         if let Ok(template) = w.model.kv_str("tokenizer.chat_template") {
             value["template_sha256"] = json!(sha256(template.as_bytes()));
         }
         let table = &w.model.files[w.ple_table.t.shard];
         let (offset, len) = (t.offset as usize, t.bytes as usize);
-        let (file, payload) = match policy {
-            WeightHashes::Mapped => model::hash::sha256_mapped_and_range(&table.mmap, offset, len),
-            WeightHashes::Benchmark => model::hash::sha256_file_and_range(
-                &table.path,
-                table.opened_metadata().ok().as_ref(),
-                &table.mmap,
-                offset,
-                len,
-            ),
-        };
+        let (file, payload) = model::hash::sha256_file_and_range(
+            &table.path,
+            table.opened_metadata().ok().as_ref(),
+            &table.mmap,
+            offset,
+            len,
+        );
         value["file_sha256"] = json!(file);
         value["payload_sha256"] = json!(payload);
     }
@@ -163,12 +148,7 @@ pub(super) fn controller(app: &mut App, _model: &model::gguf::Model) -> Result<(
 
 /// Compute once from the mapping used to construct the worker. Length prefixes
 /// preserve token boundaries. No weights are scanned without --hash-weights.
-pub(crate) fn identity(
-    w: &Weights,
-    app: &App,
-    projector: Option<&str>,
-    hash: Option<WeightHashes>,
-) -> Value {
+pub(crate) fn identity(w: &Weights, app: &App, projector: Option<&str>, hash: bool) -> Value {
     let m = &w.model;
     let mut vocab = Sha256::new();
     for key in [
@@ -195,11 +175,10 @@ pub(crate) fn identity(
         .and_then(|v| v.as_array())
         .map(|a| a.iter().map(|v| v.as_u64()).collect::<Vec<_>>());
     let vision = projector.map(|path| {
-        let digest = hash.and_then(|policy| {
-            model::gguf::Model::open(path)
-                .ok()
-                .map(|p| policy.file(&p.files[0]))
-        });
+        let digest = hash
+            .then(|| model::gguf::Model::open(path).ok())
+            .flatten()
+            .map(|p| file_sha256(&p.files[0]));
         json!({"active":true,"sha256":digest})
     });
     json!({

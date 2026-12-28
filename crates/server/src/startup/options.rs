@@ -184,12 +184,7 @@ impl Flags<'_> {
                 << 30;
         }
     }
-    pub fn disk(
-        &self,
-        opt: &Options,
-        w: &model::Weights,
-        config: &serde_json::Value,
-    ) -> Option<engine_worker::disk::Disk> {
+    pub fn disk(&self, opt: &Options, w: &model::Weights) -> Option<engine_worker::disk::Disk> {
         use engine_worker::disk::Disk;
         let dir = self.arg("--disk-cache")?;
         if !opt.disk_requested {
@@ -197,7 +192,7 @@ impl Flags<'_> {
         }
         // Checked by args::check even for print-only commands.
         let gib = self.parsed("--disk-cache-gib", "40").parse::<u64>().ok()?;
-        Disk::open(dir.into(), gib << 30, w, config)
+        Disk::open(dir.into(), gib << 30, w)
             .inspect_err(|e| eprintln!("engine: disk cache: off, {e}"))
             .ok()
     }

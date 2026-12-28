@@ -10,12 +10,7 @@ pub(crate) fn unsupported(_: &Options, _: bool) -> Option<&'static str> {
     Some("protected disk persistence is unavailable on this platform")
 }
 impl Disk {
-    pub(crate) fn open(
-        _: std::path::PathBuf,
-        _: u64,
-        _: &model::Weights,
-        _: &Value,
-    ) -> std::io::Result<Self> {
+    pub(crate) fn open(_: std::path::PathBuf, _: u64, _: &model::Weights) -> std::io::Result<Self> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
     pub(super) fn bind(

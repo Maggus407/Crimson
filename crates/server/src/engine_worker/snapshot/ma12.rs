@@ -3,6 +3,7 @@ use super::{file, fingerprint};
 use std::fs;
 
 fn with_checkpoint(run: impl FnOnce(&std::path::Path, [u8; 32], &[u32])) {
+    let _no_spawn = crate::engine_worker::tests::SPAWN.read().unwrap();
     let dir = std::env::temp_dir().join(format!(
         "ma12-{}-{}",
         std::process::id(),

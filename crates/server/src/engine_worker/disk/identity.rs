@@ -31,39 +31,21 @@ impl Fields {
     }
 }
 
-fn from_hex(v: &Value) -> Option<Key> {
-    let s = v.as_str()?;
-    if s.len() != 64 || !s.is_ascii() {
-        return None;
-    }
-    let mut key = [0; 32];
-    for (i, d) in key.iter_mut().enumerate() {
-        *d = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?
-    }
-    Some(key)
+/// GGUF contains tokenizer, template, architecture and positional parameters. Shaders are
+/// linked into the executable. Every mapped byte counts, in a fixed partition on all cores:
+/// one thread needs longer for the weights than the whole load does.
+pub(super) fn shard(bytes: &[u8]) -> io::Result<Key> {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
+    super::super::snapshot::fingerprint(bytes, workers)
 }
 
-/// profile::ngram computed these in this process on these exact mappings, if requested.
-/// They never come from CLI or persistent metadata. GGUF contains tokenizer, template,
-/// architecture and positional parameters. Shaders are linked into the executable.
-pub(super) fn shard(bytes: &[u8]) -> Key {
-    Sha256::digest(bytes).into()
-}
-
-pub(super) fn model(w: &model::Weights, config: &Value) -> io::Result<Key> {
+pub(super) fn model(w: &model::Weights) -> io::Result<Key> {
     let mut h = Fields::new(b"mapped");
     h.num(w.model.files.len() as u64);
     let active = w.ple_table.t.shard;
-    for (i, f) in w.model.files.iter().enumerate() {
-        let known = if i == 0 {
-            from_hex(&config["ngram"]["primary_sha256"])
-        } else if i == active {
-            from_hex(&config["ngram"]["file_sha256"])
-        } else {
-            None
-        };
+    for f in &w.model.files {
         h.num(f.mmap.len() as u64);
-        h.bytes(&known.unwrap_or_else(|| shard(&f.mmap[..])));
+        h.bytes(&shard(&f.mmap[..])?);
     }
     h.num(active as u64);
     h.num(w.ngram.offset);

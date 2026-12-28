@@ -1,5 +1,9 @@
 use super::*;
-use std::sync::mpsc;
+use std::sync::{RwLock, mpsc};
+
+/// A child holds copies of every open descriptor until it execs. One on a checkpoint makes the
+/// lease that replaces the file fail, so do not spawn (write) while a test uses one (read).
+pub(super) static SPAWN: RwLock<()> = RwLock::new(());
 
 #[test]
 fn only_a_fatal_load_stops_the_worker() {
