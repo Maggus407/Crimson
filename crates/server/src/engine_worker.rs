@@ -16,6 +16,8 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 mod marks;
+#[cfg(feature = "multi-gpu")]
+pub(crate) mod multi;
 mod options;
 pub mod placement;
 pub use options::Options;
@@ -27,18 +29,11 @@ pub(crate) mod disk;
 mod held;
 mod jobs;
 mod request;
+use request::failure;
 pub mod resources;
 mod run;
 pub(crate) mod snapshot;
 mod uma;
-
-fn failure(e: gpu::Error) -> Failure {
-    match e {
-        gpu::Error::Cancelled => Failure::Unavailable(e.to_string()),
-        gpu::Error::OutOfBudget { .. } => Failure::Unavailable(format!("cannot load: {e}")),
-        e => Failure::Internal(e.to_string()),
-    }
-}
 
 /// Also clear the health flag if the worker unwinds during generation.
 struct Unload<'a>(&'a AtomicBool);

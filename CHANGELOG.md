@@ -3,7 +3,19 @@
 Measurements and the history of every subsystem are in `TODO.md` and `TODO-history.md`; this file lists
 what changes for someone who uses the engine.
 
-## Unreleased
+## 0.3.0
+
+- Experimental long contexts now include 384K, 512K, 768K and 1M tokens.
+  Use Q8 KV, one sequence and `--experimental-context`. Check memory with
+  `--print-plan` first. Serving 768K or 1M also requires `--confirm-context`
+  with the exact token count. [Capacity and validation](docs/context-compression-report.md)
+  describes the limits, including what has been tested for retrieval.
+- Source builds can enable experimental multi-GPU inference with
+  `cargo build --release --locked -p server --features multi-gpu`.
+  [Multi-GPU setup](research/multi-gpu/README.md) covers layer splits,
+  pipelines, handoff and replicas. This mode does not support `--disk-cache`.
+- The server supports Q8_0 host n-gram tables and reports reasoning token
+  usage in chat completions.
 
 - On the RX 7900 XTX, eligible text requests now use twelve-column verification
   automatically with `--mmproj`. Image requests and loads with insufficient free VRAM

@@ -104,9 +104,35 @@ impl SpillOrder {
 }
 
 fn build<const HOST: bool>(model: &Model, bar: bool, layers: u64, mtp: bool) -> Plan {
+    filtered::<HOST>(model, bar, layers, mtp, |_| true)
+}
+
+#[cfg(feature = "multi-gpu")]
+pub(crate) fn rank_plan(model: &Model, layers: std::ops::Range<usize>) -> Plan {
+    // Shared decoder descriptors reference the embedding, PLE and output head.
+    // Charge these fixed replicas on both devices, never replicate trunk blocks.
+    filtered::<false>(model, false, 0, false, |name| {
+        if let Some(blk) = name.strip_prefix("blk.") {
+            let (id, role) = blk.split_once('.').expect("validated Qwen block");
+            layers.contains(&id.parse().expect("validated block id"))
+                || (id == "1" && role.starts_with("ple_"))
+        } else {
+            true
+        }
+    })
+}
+
+fn filtered<const HOST: bool>(
+    model: &Model,
+    bar: bool,
+    layers: u64,
+    mtp: bool,
+    include: impl Fn(&str) -> bool,
+) -> Plan {
     let ts = model.tensors();
     let mut order: Vec<usize> = (0..ts.len())
         .filter(|&i| ts[i].shard == 0 && !HOST_ONLY.contains(&ts[i].name.as_str()))
+        .filter(|&i| include(&ts[i].name))
         .filter(|&i| mtp || !ts[i].name.starts_with("blk.40."))
         .collect();
     order.sort_by_key(|&i| ts[i].offset);

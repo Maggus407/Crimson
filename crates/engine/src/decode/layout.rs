@@ -27,3 +27,7 @@ pub const STEP_MTP_OUT_STRIDE: u64 = 1024;
 pub const STEP_MTP_H: u64 = 16384;
 /// Most draft steps per round.
 pub const MAX_DRAFT: usize = 4;
+
+pub fn is_attn(il: usize) -> bool {
+    il % 4 == 3
+}

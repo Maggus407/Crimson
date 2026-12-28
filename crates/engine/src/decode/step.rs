@@ -81,10 +81,34 @@ impl<'g> Decoder<'g> {
         let (mut cur, mut m) = (0usize, 0usize);
         let mut pending: Option<Combine> = None;
         let mut pending_layer: Option<usize> = None;
-        mark!("embed");
-        k.ple.record_embed(&mut r, &self.ple, step, s.res[cur]);
-        r.barrier();
-        for (il, l) in self.layers.iter().enumerate() {
+        #[cfg(feature = "multi-gpu")]
+        let start = self.stage.as_ref().map_or(0, |s| s.start);
+        #[cfg(not(feature = "multi-gpu"))]
+        let start = 0;
+        if start == 0 {
+            mark!("embed");
+            k.ple.record_embed(&mut r, &self.ple, step, s.res[cur]);
+            r.barrier();
+        }
+        #[cfg(feature = "multi-gpu")]
+        if let Some(sg) = &self.stage
+            && sg.start != 0
+        {
+            sg.record(
+                &mut r,
+                &self.scratch.buffer,
+                [s.res[0], s.out, s.inj[1]],
+                1,
+                1,
+                multi::Direction::Receive,
+            );
+            pending = Some(Combine {
+                out: s.out,
+                inj: s.inj[1],
+            });
+        }
+        for (local, l) in self.layers.iter().enumerate() {
+            let il = local + start;
             if il == 1 {
                 // PLE reads the combined residual: combine layer 0's ffn output explicitly first
                 let c = pending.take().unwrap();
@@ -187,6 +211,23 @@ impl<'g> Decoder<'g> {
                 });
                 m += 1;
             }
+        }
+        #[cfg(feature = "multi-gpu")]
+        if let Some(sg) = &self.stage
+            && sg.end < N_LAYER
+        {
+            // Each whole layer writes two mixer results. The FFN combine
+            // stays pending, exactly as it does across an unsplit boundary.
+            sg.record(
+                &mut r,
+                &self.scratch.buffer,
+                [s.res[0], s.out, s.inj[1]],
+                1,
+                1,
+                multi::Direction::Send,
+            );
+            r.barrier_host();
+            return Ok((r.finish()?, sec, s.res[0]));
         }
         mark!("head (final mixer + LM head)");
         self.record_mixer(
@@ -331,69 +372,8 @@ impl<'g> Decoder<'g> {
         self.h_src = HSrc::Plain { next: pos + 1 };
         Ok(t)
     }
-
-    /// Execute the final prompt token exactly once, with the full target
-    /// head and no sampler. No token, history entry or random draw is produced.
-    #[cfg(feature = "probe4")]
-    pub(crate) fn score_step(
-        &mut self,
-        tok: u32,
-        pos: u32,
-        ple: &[f32],
-        labels: [u32; 2],
-        full: bool,
-    ) -> Result<[f32; 2]> {
-        if pos >= self.ctx
-            || tok >= N_VOCAB
-            || labels[0] == labels[1]
-            || labels.iter().any(|&v| v >= N_VOCAB)
-            || !self.records("head")
-            || self.awaiting != 0
-            || ple.len() != 2048
-        {
-            return Err(gpu::Error::Missing("invalid score step".into()));
-        }
-        self.flush()?;
-        self.tier_before(tier::TRUNK, pos, 1)?;
-        let (cmd, _, _) = self.record_step(false, Some(labels))?;
-        // SAFETY: all preceding work has completed. run waits for the
-        // host barrier and fence before the output words are read.
-        let b = unsafe { self.step.bytes_mut() };
-        b[..4].copy_from_slice(&pos.to_le_bytes());
-        b[4..8].copy_from_slice(&tok.to_le_bytes());
-        for (dst, v) in b[STEP_PLE as usize..].chunks_exact_mut(4).zip(ple) {
-            dst.copy_from_slice(&v.to_le_bytes());
-        }
-        self.gpu.run(&cmd)?;
-        self.h_src = HSrc::Plain { next: pos + 1 };
-        let pair = if full {
-            let all = self.logits()?;
-            labels.map(|id| all[id as usize])
-        } else {
-            std::array::from_fn(|i| {
-                let j = STEP_OUT as usize + 4 * i;
-                f32::from_le_bytes(b[j..j + 4].try_into().unwrap())
-            })
-        };
-        if !pair.into_iter().all(f32::is_finite) || !(pair[0] - pair[1]).is_finite() {
-            return Err(gpu::Error::Missing("non-finite scores".into()));
-        }
-        Ok(pair)
-    }
-
-    /// Reads the logits of the last step after in-place sampler penalties.
-    pub fn logits(&self) -> Result<Vec<f32>> {
-        let mut b = vec![0u8; N_VOCAB as usize * 4];
-        self.gpu.download(
-            &self.scratch.buffer,
-            self.s.logits - self.scratch.buffer.addr,
-            &mut b,
-        )?;
-        Ok(b.chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect())
-    }
 }
+mod scores;
 
 #[cfg(test)]
 mod tests;

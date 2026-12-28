@@ -56,6 +56,12 @@ impl<'g> Decoder<'g> {
         pf.stage_samples = pf.stage_samples.map(|_| 0);
         let a = &pf.a;
         let n_layers = trunk_layers();
+        #[cfg(feature = "multi-gpu")]
+        let n_layers = self
+            .stage
+            .as_ref()
+            .filter(|s| s.active)
+            .map_or(n_layers, |s| s.end - s.start);
         let mode = rf::selected(pos0, self.kv_hot())?;
         let mut r: Recorder<'g> = if self.kv_trace() {
             self.kv_recorder(pos0)?
@@ -80,22 +86,46 @@ impl<'g> Decoder<'g> {
             self.pf_hidden_before(&mut r, pf);
             r.barrier();
         }
-        r.phase("embed");
-        r.dispatch(
-            &self.k.ple.embed,
-            [8, n, 1],
-            &EmbedArgs {
-                step: a.step,
-                emb: self.ple.emb,
-                res: a.res,
-            },
-        );
-        r.barrier();
-        if pf.img_on {
-            pf.img.as_ref().unwrap().record_embed(&mut r, n, a.res);
+        #[cfg(feature = "multi-gpu")]
+        let start = self.stage.as_ref().map_or(0, |s| s.start);
+        #[cfg(not(feature = "multi-gpu"))]
+        let start = 0;
+        if start == 0 {
+            r.phase("embed");
+            r.dispatch(
+                &self.k.ple.embed,
+                [8, n, 1],
+                &EmbedArgs {
+                    step: a.step,
+                    emb: self.ple.emb,
+                    res: a.res,
+                },
+            );
             r.barrier();
+            if pf.img_on {
+                pf.img.as_ref().unwrap().record_embed(&mut r, n, a.res);
+                r.barrier();
+            }
         }
-        for (il, l) in self.layers.iter().enumerate().take(n_layers) {
+        #[cfg(feature = "multi-gpu")]
+        if let Some(sg) = &self.stage
+            && sg.start != 0
+        {
+            sg.record(
+                &mut r,
+                &pf.buf,
+                [a.res, a.out, a.inj[1]],
+                nr,
+                n,
+                multi::Direction::Receive,
+            );
+            pending = Some(Combine {
+                out: a.out,
+                inj: a.inj[1],
+            });
+        }
+        for (local, l) in self.layers.iter().enumerate().take(n_layers) {
+            let il = local + start;
             r.rf_layer(il as i32);
             if il == 1 {
                 r.phase("rest");
@@ -135,6 +165,24 @@ impl<'g> Decoder<'g> {
                 });
                 m += 1;
             }
+        }
+        #[cfg(feature = "multi-gpu")]
+        if let Some(sg) = &self.stage
+            && sg.end < N_LAYER
+            && sg.active
+        {
+            // Each whole layer writes two mixer results. The FFN combine
+            // stays pending, exactly as it does across an unsplit boundary.
+            sg.record(
+                &mut r,
+                &pf.buf,
+                [a.res, a.out, a.inj[1]],
+                nr,
+                n,
+                multi::Direction::Send,
+            );
+            r.barrier_host();
+            return Ok((r.finish()?, a.res));
         }
         // the final mixer's output (the LM head's input) is not needed: only its combine, which leaves
         // h_nextn of every token in the residual
@@ -329,59 +377,5 @@ impl<'g> Decoder<'g> {
         }
         Ok(t)
     }
-
-    /// Whether a chunk of `n` tokens at `pos` fits: its padding to 64 tokens must end inside the context.
-    pub fn prefill_fits(&self, pos: u32, n: u32) -> bool {
-        !gpu::window_prefill()
-            && (1..=pf_batch()).contains(&n)
-            && (n <= pf_max() || self.pf_sel.is_none())
-            && pos as u64 + n.next_multiple_of(64) as u64 <= self.ctx as u64
-    }
-
-    /// Whether a chunk with MTP cells can start at `pos`: the hidden row of `pos - 1` is at hand (empty
-    /// sequence, a plain step or a chunk came last) and the MTP cache holds exactly the cells before `pos`.
-    pub fn prefill_ready(&self, pos: u32) -> bool {
-        self.awaiting == 0
-            && self.commit == 0
-            && self.step_first != Some(pos)
-            && self.mtp_pos == pos
-            && match self.h_src {
-                HSrc::Zero => pos == 0,
-                HSrc::Plain { next } | HSrc::Chunk { next } => next == pos,
-                _ => false,
-            }
-    }
-
-    /// Reads `h_nextn` [8192] of token `col` of the last prefill chunk.
-    pub fn prefill_residual(&self, col: u32) -> Result<Vec<f32>> {
-        let pf = self.pf.as_ref().expect("no prefill yet");
-        assert!(col < self.pf_last.0);
-        let mut b = vec![0u8; 8192 * 4];
-        self.gpu.download(
-            &pf.buf,
-            self.pf_last.1 + col as u64 * 8192 * 4 - pf.buf.addr,
-            &mut b,
-        )?;
-        Ok(b.chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect())
-    }
-
-    /// Allocates the prefill scratch before the first chunk: a server's VRAM use is then fixed once it is loaded, and a card without room for
-    /// it fails the load (`OutOfBudget`) instead of the first long prompt.
-    pub fn prefill_alloc(&mut self) -> Result<()> {
-        if gpu::window_prefill() {
-            return Err(gpu::Error::Missing(
-                "bulk prefill disabled, use text generation with quiet windows".into(),
-            ));
-        }
-        if self.pf.is_none() {
-            self.pf = Some(Box::new(Prefill::new(
-                self.gpu,
-                self.ctx,
-                self.kv_hot().unwrap_or(0),
-            )?));
-        }
-        Ok(())
-    }
 }
+mod storage;

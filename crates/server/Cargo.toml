@@ -40,6 +40,7 @@ workspace = true
 
 [features]
 disk-validation = ["gpu/validation-paged-ple", "engine/disk-validation"]
+multi-gpu = ["engine/multi-gpu"]
 probe4 = ["engine/probe4"]
 transfer-profile = ["gpu/transfer-profile"]
 decision = ["dep:decision"]

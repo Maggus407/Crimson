@@ -9,6 +9,7 @@ publish.workspace = true
 [features]
 # Validation only. Counts actual prefill commands recorded on the worker thread.
 disk-validation = []
+multi-gpu = ["gpu/multi-gpu"]
 # Exclusive diagnostic only. No listener or agent action.
 probe4 = []
 # Record selected matrix pipelines in the standalone column diagnostic.
@@ -30,6 +31,10 @@ causal-prefill = []
 [[example]]
 name = "lq3_trace"
 required-features = ["qsa-trace"]
+
+[[example]]
+name = "multi"
+required-features = ["multi-gpu"]
 
 [dependencies]
 stdio = { path = "../stdio" }

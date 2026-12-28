@@ -35,6 +35,8 @@ impl Resolved {
         });
 
         app.set_slot_capacity(opt.seqs);
+        #[cfg(feature = "multi-gpu")]
+        let parallel = app.config["parallel"].take();
         app.config = serde_json::json!({
             "profile": w.layout.name(),
             "capabilities":{"schema":1,"internal_positions":0,"tools":true,"parallel_calls":true,
@@ -84,6 +86,13 @@ impl Resolved {
         opt.describe_sequences(&mut app.config);
         app.config["test_schedule"] = serde_json::json!(opt.test_schedule);
         app.config["prefill_batch_tokens"] = serde_json::Value::Null;
+        #[cfg(feature = "multi-gpu")]
+        if !parallel.is_null() {
+            app.config["parallel"] = parallel;
+            app.config["checkpoint_capacity_bytes"] = serde_json::json!(0);
+            app.config["prefill_chunk_tokens"] = serde_json::json!(engine::decode::pf_max());
+            app.config["prefill_batch_tokens"] = app.config["prefill_chunk_tokens"].clone();
+        }
         if ctx_class > 262144 {
             app.config["experimental_context"] = serde_json::json!(true);
             app.config["trained_context"] = serde_json::json!(w.cfg.context_train);

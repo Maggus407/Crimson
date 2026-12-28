@@ -19,6 +19,8 @@ pub mod gemm;
 pub mod hc;
 pub mod matvec;
 pub mod moe;
+#[cfg(feature = "multi-gpu")]
+pub mod parallel;
 mod pending;
 pub mod ple;
 pub mod sample;

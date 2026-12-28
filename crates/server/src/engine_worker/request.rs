@@ -1,8 +1,16 @@
 //! A request's session and the statistics its sink gets.
 
-use crate::worker::{GenRequest, GenStats, SessionTimes};
+use crate::worker::{Failure, GenRequest, GenStats, SessionTimes};
 use engine::spec;
 use std::time::Instant;
+
+pub(super) fn failure(e: gpu::Error) -> Failure {
+    match e {
+        gpu::Error::Cancelled => Failure::Unavailable(e.to_string()),
+        gpu::Error::OutOfBudget { .. } => Failure::Unavailable(format!("cannot load: {e}")),
+        e => Failure::Internal(e.to_string()),
+    }
+}
 
 /// What the sink reports of `g`, including image encoding and parking before a cold reset.
 pub(super) fn gen_stats(

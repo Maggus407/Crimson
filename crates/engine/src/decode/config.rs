@@ -2,6 +2,10 @@
 
 use super::*;
 
+pub(crate) fn compact_prefill() -> bool {
+    cfg!(feature = "kv-sweep") && std::env::var("PF_XTX_COMPACT").as_deref() == Ok("1")
+}
+
 impl<'g> Decoder<'g> {
     /// Allocates all per-sequence memory for `ctx` cells (F16 KV) and records the step.
     pub fn new(
