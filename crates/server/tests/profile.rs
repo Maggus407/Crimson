@@ -397,7 +397,19 @@ fn experimental_context_admission_precedes_device_access() {
         assert!(
             error(dir.server().args(["--ctx", &n.to_string()])).contains("--experimental-context")
         );
-        assert!(error(start().args(["--seqs", "2"])).contains("--seqs 1"));
+        if n == 524288 {
+            let pair = config(start().args(["--seqs", "2", "--kv-hot", "65536"]));
+            assert_eq!(pair["seq_ctx"], n);
+            assert_eq!(pair["total_ctx"], 2 * n);
+            assert_eq!(pair["kv_hot"], 65536);
+            assert_eq!(pair["resident_host_kv_bytes"], (2 * mib as u64) << 20);
+            assert!(
+                error(start().args(["--seqs", "2", "--host-cache-budget", "11"]))
+                    .contains("resident KV")
+            );
+        } else {
+            assert!(error(start().args(["--seqs", "2"])).contains("--seqs 1"));
+        }
         assert!(error(start().args(["--kv", "f16"])).contains("--kv q8"));
         assert!(error(start().env("KV_HOT", n.to_string())).contains("KV_HOT"));
         assert_eq!(

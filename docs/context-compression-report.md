@@ -1,6 +1,6 @@
 # Context capacity and verification
 
-The default remains 131,072 positions. The existing 262,144 setting still supports two resident sequences. Every larger setting requires Q8 KV and a single sequence. Use a dedicated test server and reserve space for the reply. A 524,288-position context with 4,096 positions reserved accepts 520,192 rendered input tokens. A full input leaves no space and returns HTTP 400.
+The default remains 131,072 positions. The existing 262,144 setting still supports two resident sequences. Larger settings require Q8 KV. At 524,288 positions you can select one or two resident sequences. Other larger settings require one. Use a dedicated test server and reserve space for the reply. A 524,288-position context with 4,096 positions reserved accepts 520,192 rendered input tokens. A full input leaves no space and returns HTTP 400.
 
 This development branch combines the earlier capacity, prefill and verification experiments. The results below identify the individual builds used for measurement. The combined build has no independent million-token quality validation.
 
@@ -145,3 +145,70 @@ five paired prompt-time reductions was 12.39 s, or 9.12 percent. The answer
 hash was unchanged in all pairs. The measured server revision was
 `0f5d9d3`. Neither this experimental allocator nor expert batching is a
 new serving default.
+
+## Two independent 512K histories
+
+For an experimental two-slot run, add `--seqs 2 --kv-hot 65536 --park 0 --host-cache-budget 13`
+in place of `--seqs 1` in the 524288 plan and server commands above. Check the
+plan on the target machine first. Both rings use GPU memory. The full Q8
+histories use 11,968 MiB of host memory before checkpoints. The host cache
+budget does not include the n-gram table.
+
+With the dedicated loopback server running and its cache empty, run
+
+```sh
+python3 -IB tools/context_pair.py --port 18247 --tokens 475000
+```
+
+The client submits two different code archives concurrently, then repeats
+both requests. It checks each answer against a different constant and checks
+that both prompts reuse their own histories with parking disabled. The target
+size is approximate. Use the reported token counts for comparisons. This
+probe tests isolation and reuse, not general retrieval quality.
+
+### RX 7900 XTX replay check for [#33](https://github.com/Maggus407/Crimson/issues/33)
+
+With parking disabled and a 13 GiB host cache limit, the two full KV
+histories leave room for 21 checkpoints in total. A single history can
+normally hold 24. Without earlier replacement, the first prompt took all
+21 buffers before reaching its end. At 524,288 positions with two seats,
+the session now starts replacing unprotected checkpoints at each seat's
+share of the available space. This gives each history a target of ten
+checkpoints in this configuration. The allocator still checks the shared
+limit on every allocation.
+
+| Prompt tokens | Reused with only the slot restriction lifted | Reused with earlier replacement |
+|---:|---:|---:|
+| 475,355 | 43,008 | 475,354 |
+| 475,353 | 0 | 475,352 |
+
+This was one cold pair and one identical replay per build. Both independent
+lookups returned the same correct answers across builds. The remaining
+token is required for generation. The server processes the two prefills
+in sequence. These counts describe cache reuse, not concurrent throughput.
+
+The comparison used a native Linux build with `engine/xtx-sparse`, Q8 KV,
+a 65,536-token GPU ring per seat, a pageable Q8_0 host n-gram table, the
+BF16 projector with a 1,024 MiB vision reserve, zero host expert layers,
+a 24,576-token shortlist and three drafts. Both requests contained text
+only. A locked table can put additional pressure on system memory.
+
+### Ring size on the two-slot XTX build
+
+With the same configuration, `PF_MAX_TOK=2048 PF_EXP_AHEAD=4 PF_EXP_WAHEAD=1`,
+and both slots configured, a single uncached request at a time gave the
+following results. Each server warmed up with `novel.txt` and then ran
+`long250k.txt` (249,978 input tokens, 512 output tokens) with seeds 1–5,
+temperature 1, top-p 0.95 and top-k 20. Both used 8,192-token expert batches.
+
+| GPU ring per seat | Prefill tok/s min / median / max | Decode tok/s min / median / max |
+|---:|---:|---:|
+| 65,536 | 5,659 / 5,664 / 5,667 | 272.1 / 299.2 / 300.7 |
+| 81,920 | 5,813 / 5,815 / 5,822 | 273.0 / 300.5 / 301.3 |
+
+Assistant messages matched for all five seeds. Both runs accepted 1,722
+of 2,058 drafts. The 81,920 ring improved median prefill by 2.66% on this
+prompt and used about 374 MiB more VRAM across the two seats. Check
+`--print-plan` before trying it. On this card, 90,112 positions reduced
+the planned batch to 4,096 and disabled the XTX V7 prefill path. Available
+memory and the projector can change that threshold.

@@ -32,14 +32,15 @@ Model and endpoint
   --ctx N              context in tokens: 65536, 98304, 131072 or 262144 (131072); 16384 and 32768
                        leave more VRAM to the desktop
   --experimental-context  allow 393216, 524288, 786432 or 1048576 with Q8 and one sequence.
+                       At 524288, two sequences are also supported.
   --confirm-context N  required for 786432 and 1048576 unless planning. Must match --ctx.
                        Validate 524288 before 786432 and 786432 before 1048576.
   --seqs N             resident conversations, 1 to 5 (1). Values 3 to 5 require --experimental-seqs.
                        With 2 a request can continue either without a copy, and two requests are
                        served at once (a long answer and the request behind it share the card;
-                       a third request waits). They share the card memory of one: at --ctx 262144
-                       each keeps 262144 tokens with a smaller part of them on the card, below
-                       that each has half of --ctx
+                       a third request waits). They share the card memory of one: at 262144 and 524288
+                       each keeps the full context with a smaller GPU ring. Below 262144
+                       each has half of --ctx
   --test-schedule      add schedule and first-logit checksums to --test-token-log (offline tests only)
   --experimental-seqs  enable --seqs 3 to 5 on the RX 7900 XTX for cached text only.
                        Set --ctx 32768 or 65536 PER sequence and --kv q8. At most two
@@ -356,7 +357,10 @@ pub fn check_context(
 ) -> Result<(), String> {
     match ctx {
         16384 | 32768 | 65536 | 98304 | 131072 | 262144 => Ok(()),
-        393216 | 524288 | 786432 | 1048576 if !q8 || seqs != 1 => {
+        524288 if !q8 || !matches!(seqs, 1 | 2) => {
+            Err("--ctx 524288 requires --kv q8 and --seqs 1 or 2".into())
+        }
+        393216 | 786432 | 1048576 if !q8 || seqs != 1 => {
             Err(format!("--ctx {ctx} requires --kv q8 and --seqs 1"))
         }
         393216 | 524288 | 786432 | 1048576 if !experiment => {

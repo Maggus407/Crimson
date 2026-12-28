@@ -194,3 +194,14 @@ fn bounded_handoff_is_on_a_full_batch() {
         assert!(layout::options(Some("bounded"), p).is_err());
     }
 }
+
+#[test]
+fn sweep_profile_requires_one_text_slot() {
+    assert!(layout::check_profile(true, 2, false).is_err());
+    assert!(layout::check_profile(true, 1, true).is_err());
+    assert!(layout::check_profile(false, 1, false).is_err());
+    assert_eq!(
+        layout::check_profile(true, 1, false).is_ok(),
+        !cfg!(feature = "causal-prefill")
+    );
+}

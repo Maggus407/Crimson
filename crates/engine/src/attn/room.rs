@@ -16,7 +16,8 @@ fn supported(ctx: u32, q8: bool, seqs: usize) -> bool {
     }
     match ctx {
         1..=131072 | 262144 => matches!(seqs, 1 | 2),
-        393216 | 524288 | 786432 | 1048576 => q8 && seqs == 1,
+        524288 => q8 && matches!(seqs, 1 | 2),
+        393216 | 786432 | 1048576 => q8 && seqs == 1,
         _ => false,
     }
 }

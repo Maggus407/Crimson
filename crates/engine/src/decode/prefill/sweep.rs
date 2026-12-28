@@ -26,13 +26,13 @@ pub(super) use layout::Layout;
 #[cfg(feature = "kv-sweep")]
 impl Decoder<'_> {
     pub(crate) fn check_sweep_layout(rt: &crate::budget::Runtime) -> Result<()> {
-        if let Some((_, pages, true)) = layout::configured()? {
-            if !rt.q8 || rt.seqs != 1 || rt.vision.is_some() || cfg!(feature = "causal-prefill") {
-                return Err(gpu::Error::Missing(
-                    "bounded sweep requires single-slot Q8 text".into(),
-                ));
-            }
-            Layout::for_mode(rt.ctx, rt.hot, pages, true)?;
+        // A request without an explicit page count can fall back at load.
+        // Strict requests must pass the same layout checks during planning.
+        if let Some((_, pages, bounded)) = layout::configured()?
+            && std::env::var_os("PF_KV_SWEEP_PAGES").is_some()
+        {
+            layout::check_profile(rt.q8, rt.seqs, rt.vision.is_some())?;
+            Layout::for_mode(rt.ctx, rt.hot, pages, bounded)?;
         }
         Ok(())
     }

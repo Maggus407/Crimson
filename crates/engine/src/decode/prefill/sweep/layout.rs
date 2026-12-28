@@ -1,6 +1,15 @@
 //! Byte ranges in the single device-addressed owner. No descriptors are bound.
 use super::*;
 
+pub(super) fn check_profile(q8: bool, seqs: usize, vision: bool) -> Result<()> {
+    if !q8 || seqs != 1 || vision || cfg!(feature = "causal-prefill") {
+        return Err(gpu::Error::Missing(
+            "KV sweep requires single-slot Q8 text without causal-prefill".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) const PAGE_BYTES: u64 = PAGE as u64 * CELL;
 #[cfg(any(test, feature = "kv-sweep"))]
 pub(super) const DEFAULT: u32 = 280;

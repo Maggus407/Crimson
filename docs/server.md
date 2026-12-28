@@ -362,7 +362,7 @@ most often needed:
 | `--hash-weights` | Report SHA-256 values of the effective weights at startup for benchmarks. Off by default. Benchmark digests are cached by path and file identity in `~/.cache/amd-engine/sha256.json`, shared with `benchrun`. A changed file is hashed again. With conversation persistence enabled, the server always hashes the current mappings directly. |
 | `--print-config` | preview the selected model and settings without loading the GPU |
 | `--ctx 65536 \| 98304 \| 131072 \| 262144` | context size (default 131072). `16384` and `32768` also leave more VRAM to the desktop. |
-| `--experimental-context` | Allow 393,216, 524,288, 786,432 or 1,048,576 positions with Q8, one sequence and a successful memory check. See [capacity and retrieval](context-compression-report.md) and the [guarded XTX launcher](xtx-context-checks.md). |
+| `--experimental-context` | Allow 393,216, 524,288, 786,432 or 1,048,576 positions with Q8 and a successful memory check. Only 524,288 also accepts two sequences. See [capacity and retrieval](context-compression-report.md) and the [guarded XTX launcher](xtx-context-checks.md). |
 | `--confirm-context N` | Required to serve 786,432 or 1,048,576 positions in this experimental build. Supply the exact `--ctx` value without separators. Planning with `--print-plan` needs no confirmation. |
 | `--kv q8 \| f16` | Defaults to F16 through 65,536 tokens and Q8 above that, before dividing the context between sequences. Pin the same format for comparisons. |
 | `--kv-hot N` | With a tiered context of 262,144 or more or with `--experimental-seqs`, set the GPU ring positions **per sequence**. Accepts multiples of 1,024 from 4,096 to context minus 1,024. Omit for automatic placement. |
@@ -439,6 +439,14 @@ full context. Larger rings also move the length at which parking hands
 over the host planes. The server can fail to load if the extra buffers
 exceed the GPU budget. Do not combine `--kv-hot` with the test variable
 `KV_HOT`.
+
+At `--ctx 524288 --experimental-context --kv q8 --seqs 2` each sequence
+retains 524,288 positions. The two host KV allocations alone require
+11,968 MiB. Check `--print-plan` with the actual projector and n-gram table
+before loading. A larger `--kv-hot` ring applies to both sequences and can
+reduce the available prefill batch. On memory-constrained hosts, try
+`--park 0 --host-cache-budget 13` and check system RAM separately. The
+budget excludes the n-gram table, projector and other processes.
 
 ### Prefill chunk size
 

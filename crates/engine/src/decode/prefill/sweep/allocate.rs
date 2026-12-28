@@ -25,14 +25,11 @@ impl Pool {
                 Ok(None)
             }
         };
-        if (!bounded && ctx != 524288)
-            || !q8
-            || seqs != 1
-            || vision
-            || !g.name.contains("RX 7900 XTX")
-            || cfg!(feature = "causal-prefill")
-        {
-            return fallback(gpu::Error::Missing("unsupported sweep profile".into()));
+        if let Err(e) = layout::check_profile(q8, seqs, vision) {
+            return fallback(e);
+        }
+        if !g.name.contains("RX 7900 XTX") {
+            return fallback(gpu::Error::Missing("KV sweep requires RX 7900 XTX".into()));
         }
         let layout = if bounded {
             Layout::for_mode(ctx, hot, pages, true)

@@ -564,7 +564,7 @@ fn reject_unsupported_or_overflowing_geometry_without_allocation() {
         let r = tier(ctx);
         for bad in [
             Runtime { q8: false, ..r },
-            Runtime { seqs: 2, ..r },
+            Runtime { seqs: 3, ..r },
             Runtime { hot: ctx, ..r },
             Runtime {
                 hot: ctx + 1024,
@@ -576,7 +576,22 @@ fn reject_unsupported_or_overflowing_geometry_without_allocation() {
             assert!(bad.cost().is_err(), "{bad:?}");
             assert!(engine::decode::text_buffers(bad.ctx, bad.hot, bad.q8, bad.seqs).is_err());
         }
-        for seats in [0, 2, 3, usize::MAX] {
+        let pair = Runtime {
+            seqs: 2,
+            hot: 65536,
+            ..r
+        }
+        .cost();
+        if ctx == 524288 {
+            assert_eq!(pair.unwrap().host_kv, 2 * r.cost().unwrap().host_kv);
+            assert!(engine::decode::text_buffers(ctx, 65536, true, 2).is_ok());
+            assert!(engine::decode::text_buffers(ctx, 65536, false, 2).is_err());
+        } else {
+            assert!(pair.is_err());
+            assert_eq!(engine::decode::seq_room(ctx, true, 2), (0, 0));
+            assert!(engine::decode::text_buffers(ctx, 4096, true, 2).is_err());
+        }
+        for seats in [0, 3, usize::MAX] {
             assert_eq!(engine::decode::seq_room(ctx, true, seats), (0, 0));
             assert!(engine::decode::text_buffers(ctx, 4096, true, seats).is_err());
         }

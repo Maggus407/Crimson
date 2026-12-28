@@ -75,12 +75,15 @@ fn known_and_unknown() {
 }
 
 #[test]
-fn tiered_context_is_explicit_and_single_sequence() {
+fn tiered_context_requires_explicit_opt_in_and_supported_seat_count() {
     for n in [393216, 524288] {
         assert!(check_context(n, true, 1, true, false).is_ok());
         assert!(check_context(n, true, 1, false, false).is_err());
         assert!(check_context(n, false, 1, true, false).is_err());
-        for seqs in [0, 2, 3, usize::MAX] {
+        assert_eq!(check_context(n, true, 2, true, false).is_ok(), n == 524288);
+        assert!(check_context(n, false, 2, true, false).is_err());
+        assert!(check_context(n, true, 2, false, false).is_err());
+        for seqs in [0, 3, usize::MAX] {
             assert!(check_context(n, true, seqs, true, false).is_err());
         }
         for hot in [4096, 106496, 262144, n - 1024] {
