@@ -51,7 +51,8 @@ impl<'a> Gen<'a> {
             self.drafted(&mut r, wall, tm.map_or(0.0, |t| t.total_us));
         }
         let mut t = Instant::now();
-        gather::window(self.w, &self.seq[..pos0], &[id_last], &mut self.window_ple);
+        self.hints
+            .window(self.w, &self.seq[..pos0], &[id_last], &mut self.window_ple);
         let d = lap(&mut t);
         self.st.ple_s += d;
         self.tl.ple_s += d;

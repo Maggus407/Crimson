@@ -201,13 +201,15 @@ mod tests {
     fn prefetch_reserve() {
         assert_eq!(BYTES, 68 << 20);
         for (ctx, hot) in [(524288, 90112), (1048576, 65536)] {
-            let (a, _) = Prefill::plan(ctx, hot, 2048, 8192);
-            let (_, end) = expert_s(0, 8192);
-            assert_eq!(end % 16, 0);
-            let fast = xtx::eligible(None, 2048, 8192);
-            assert!(expert_bytes(8192, fast) <= a.res);
-            if fast {
-                assert!(end + BYTES <= a.res);
+            for batch in [4096, 8192] {
+                let (a, _) = Prefill::plan(ctx, hot, 2048, batch);
+                let (_, end) = expert_s(0, batch);
+                assert_eq!(end % 16, 0);
+                let fast = xtx::eligible(None, 2048, batch);
+                assert!(expert_bytes(batch, fast) <= a.res);
+                if fast {
+                    assert!(end + BYTES <= a.res);
+                }
             }
         }
     }

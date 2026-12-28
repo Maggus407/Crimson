@@ -10,5 +10,8 @@ publish.workspace = true
 stdio = { path = "../stdio" }
 memmap2.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

@@ -338,7 +338,8 @@ Conflicting on/off switches and duplicate flags are errors.
 The automatic prefill chunk size stays null until the server can check available VRAM.
 A running server reports its profile and settings under `meta.engine` in `GET /v1/models`.
 After load, `prefill_batch_tokens` gives the effective upper limit for routed experts.
-The `xtx_prefill` field identifies the V7 path in the placement plan and on the loaded server.
+The `xtx_prefill` field identifies the V7 kernel family in the placement plan and on the loaded server.
+The same field applies on the Radeon AI PRO R9700. See `resources.hardware` for the device name.
 A batch width equal to `prefill_chunk_tokens` means one chunk per call. See the [batch checks](../bench/PROTOCOL.md#expert-batches).
 
 For thinking mode, valid GGUF `general.sampling.temp`, `top_p` and `top_k` hints override
@@ -388,8 +389,9 @@ most often needed:
 | `--temp`, `--top-p`, `--top-k`, `--presence-penalty` | override the profile for requests that leave the field out |
 | `--prefill f16\|dense\|split` | If unset, use `PF_F16` when provided, otherwise `f16` with either cache format. |
 | `PF_MAX_TOK` (environment) | override the automatic prefill chunk size with a multiple of 64 from 64 to 2,048 in the standard build |
-| `PF_XTX_PREFILL` (environment) | V7 defaults to on for the RX 7900 XTX with 2,048-token F16 chunks and an admitted 8,192-token batch. `0` disables the kernels and restores the one-chunk default. An explicit batch setting takes precedence over that default. `1` still respects device, format, ring, tuning and memory checks. |
-| `PF_BATCH_TOK` (environment) | Compatible RX 7900 XTX loads default to `auto` with 2,048-token F16 chunks. The planner tries 8,192, then 4,096 and finally one chunk. `0` keeps one chunk. `4096` and `8192` set explicit limits. Cancellation takes effect at the next batch boundary. |
+| `PF_PLE_READAHEAD` (environment) | Off by default. On Linux x86-64, set `1` to check the bundled IQ4_NL table for missing pages and request them ahead of CPU reads. Measure both the first request and later requests before enabling it. |
+| `PF_XTX_PREFILL` (environment) | V7 uses 2,048-token F16 chunks. It defaults to on for 8,192-token batches on the RX 7900 XTX and for 2,048, 4,096 and 8,192 on the Radeon AI PRO R9700 (RADV GFX1201). `0` disables the kernels and restores the one-chunk default. An explicit batch setting takes precedence over that default. `1` still respects device, format, ring, tuning and memory checks. |
+| `PF_BATCH_TOK` (environment) | Compatible RX 7900 XTX and Radeon AI PRO R9700 (RADV GFX1201) loads default to `auto` with 2,048-token F16 chunks. The planner tries 8,192, then 4,096 and finally one chunk. `0` keeps one chunk. `4096` and `8192` set explicit limits. Cancellation takes effect at the next batch boundary. |
 | `--mmproj FILE` | Enables `image_url` parts with base64 data URIs. The server keeps as many projector weights as fit on the card while leaving `--vision-reserve` MiB (default 256) free. It streams the rest from host memory. |
 | `--image-min-tokens N`, `--image-max-tokens N` | Per-image resize targets from 8 to 4,096. Both default to 1,024. The default llama.cpp rounding can cross either target. |
 | `--image-strict-max` | Enforce the upper target on each image. Off by default. See [image token counts](#image-token-counts). |
@@ -438,23 +440,67 @@ exceed the GPU budget. Do not combine `--kv-hot` with the test variable
 
 ### Prefill chunk size
 
-On the RX 7900 XTX the server selects **2,048 tokens** for F16 prefill when the
-remaining VRAM budget allows it. After loading the decoder and draft shortlist,
-it checks the device and BAR heaps and keeps the configured device reserve.
+For a Radeon AI PRO R9700, run `crimson server --list-devices` and select
+the card with `--device INDEX`. Automatic device selection still looks for
+RDNA3. A warning about an unverified card is expected on the R9700.
+The automatic choice below concerns the prefill layout after device selection.
+
+On the RX 7900 XTX and the Radeon AI PRO R9700 reported as
+`AMD Radeon AI PRO R9700 (RADV GFX1201)`, the server selects **2,048 tokens**
+for F16 prefill when the remaining memory budget allows it. After loading
+the decoder and draft shortlist, it checks the device and BAR heaps and
+keeps the configured device reserve. The default is **1,024 tokens** when
+space is tight, on other cards or with split or dense prefill. An explicit
+`PF_MAX_TOK` takes precedence. The allocation checks still apply.
 
 `AMD_ENGINE_DEVICE_KEEP_MIB` sets the allocator headroom in MiB for this server
 (default 256, range 64–262144). A smaller margin increases the risk of eviction
 or a GPU hang when other applications allocate memory. Keep the default on a
 shared desktop. The separate `--vision-reserve` can require more headroom.
 `--print-config` reports `device_keep_bytes` and any `vram_cap_bytes`.
-It uses **1,024** when space is tight, on other cards or with split or dense prefill.
-An explicit `PF_MAX_TOK` takes precedence. The allocation checks still apply.
+
+Use `PF_BATCH_TOK=4096` for shorter waits after a client disconnects or
+`PF_BATCH_TOK=0` to stop at the next single chunk. On the R9700, both settings
+keep V7 enabled when the other requirements are met. On the RX 7900 XTX,
+the smaller widths continue to use the original kernels. The compact
+16,384-token configuration remains XTX-only. To keep larger chunks while
+disabling V7 and automatic batching, set `PF_XTX_PREFILL=0`. On the R9700,
+`PF_MAX_TOK=1024 PF_BATCH_TOK=0` restores the previous chunk and batch sizes.
+
+On Linux x86-64, `PF_PLE_READAHEAD=1` enables optional page checks for the
+bundled IQ4_NL per-layer embedding table. This can reduce the first request's
+latency when the table is missing from RAM. It can also slow down subsequent
+requests while the table is partly cached. The default skips checks and hints.
+
+For a full 8,192-token prompt gather, the reader samples 64 pages.
+When at least eight samples miss, it asks the OS to read the required page
+ranges ahead of the parallel gather. The following verification windows can need different
+pages. The reader probes one head per group of the first token and requests
+the window's pages if either probe misses. After four warm windows it checks
+every 32nd window. A miss restores checks on every window for the rest
+of the generation. Each new generation starts with its own counter.
+
+Both paths reuse the gather buffer to sort page numbers. They still read
+and decode every required row as usual, including if the OS declines a hint.
+Replacement tables bypass these checks. Startup prefetch, locking and
+memory budgets are unchanged. Any value other than `1` disables both paths.
 
 The server reassesses the budget on each load, including after an idle unload.
 While unloaded, `/v1/models` reports
 `prefill_chunk_tokens` and `prefill_scratch_bytes` as `null` for automatic selection.
-After loading, check both fields under `data[0].meta.engine`. To reproduce the
-older 1,024-token runs, use `PF_MAX_TOK=1024 target/release/crimson server`.
+After loading, check both fields and `prefill_batch_tokens` under
+`data[0].meta.engine`. For a comparison with the previous R9700 settings,
+use these overrides with the same model and options. Set `--device` to the
+R9700 index shown by `--list-devices`. This example uses index 0.
+
+```sh
+PF_MAX_TOK=1024 PF_BATCH_TOK=0 PF_XTX_PREFILL=0 PF_PLE_READAHEAD=0 \
+  target/release/crimson server --device 0
+```
+
+Remove the four overrides and restart to restore automatic selection.
+See [R9700 timings](benchmarks.md#radeon-ai-pro-r9700-prefill) for the
+trade-off between throughput and the time to free a slot after a disconnect.
 
 ### Rotating resident sequences
 

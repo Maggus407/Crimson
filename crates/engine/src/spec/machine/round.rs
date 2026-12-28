@@ -206,7 +206,8 @@ impl<'a> Gen<'a> {
         let mut toks = vec![r.id_last];
         toks.extend(&drafts);
         let mut ples = std::mem::take(&mut self.window_ple);
-        gather::window(self.w, &self.seq[..r.pos0], &toks, &mut ples);
+        self.hints
+            .window(self.w, &self.seq[..r.pos0], &toks, &mut ples);
         let dp = lap(&mut t);
         self.st.ple_s += dp;
         self.tl.ple_s += dp;

@@ -3,11 +3,27 @@
 use super::*;
 
 const LARGE: u32 = 2048;
+const AUTO_BATCH: u32 = 8192;
+const R9700: &str = "AMD Radeon AI PRO R9700 (RADV GFX1201)";
 
 pub(super) fn is_xtx(name: &str) -> bool {
     name.split_once(" (")
         .map_or(name, |(model, _)| model)
         .ends_with("RX 7900 XTX")
+}
+
+fn v7_device(name: &str) -> bool {
+    is_xtx(name) || name == R9700
+}
+
+// Unnamed plans cover every supported device. Only the R9700 uses V7 at
+// smaller widths. The optional borrowed-KV layout stays exclusive to XTX.
+pub(super) fn v7_layout(name: Option<&str>, batch: u32) -> bool {
+    match batch {
+        AUTO_BATCH => name.is_none_or(v7_device),
+        LARGE | 4096 => name.is_none_or(|model| model == R9700),
+        _ => super::borrow::enabled(batch) && name.is_none_or(is_xtx),
+    }
 }
 
 /// The first 2,048 cells use paired attention in the plain form. A batch that
@@ -27,7 +43,7 @@ fn candidates(chunk: u32, hot: u32, limit: u32) -> Vec<u32> {
 }
 
 fn server_chunk(name: &str, format: PrefillFormat, fits: impl FnOnce() -> bool) -> u32 {
-    if is_xtx(name) && format == PrefillFormat::F16 && fits() {
+    if v7_device(name) && format == PrefillFormat::F16 && fits() {
         LARGE
     } else {
         1024
@@ -68,7 +84,7 @@ impl Decoder<'_> {
     pub fn batch_candidates(name: &str, chunk: u32, hot: u32) -> Vec<u32> {
         let target = match format::configured_batch() {
             Some(n) => n,
-            None if chunk == LARGE && is_xtx(name) => 8192,
+            None if chunk == LARGE && v7_device(name) => AUTO_BATCH,
             None => 0,
         };
         candidates(chunk, hot, format::batch_for(target, chunk))
@@ -124,8 +140,8 @@ impl Decoder<'_> {
         let hot = self.kv_hot().unwrap_or(self.ctx);
         let mut batch = n;
         let widths = Self::batch_candidates(&self.gpu.name, n, hot);
-        if widths[0] < 8192
-            && is_xtx(&self.gpu.name)
+        if widths[0] < AUTO_BATCH
+            && v7_device(&self.gpu.name)
             && n == LARGE
             && format::configured_batch().is_none()
         {
@@ -205,14 +221,34 @@ mod tests {
     }
 
     #[test]
-    fn only_promote_xtx_f16_when_it_fits() {
+    fn only_promote_verified_f16_devices_when_the_chunk_fits() {
         let xtx = "AMD Radeon RX 7900 XTX (RADV NAVI31)";
-        assert_eq!(server_chunk(xtx, PrefillFormat::F16, || true), 2048);
-        assert_eq!(server_chunk(xtx, PrefillFormat::F16, || false), 1024);
-        for f in [PrefillFormat::Split, PrefillFormat::Dense] {
-            assert_eq!(server_chunk(xtx, f, || unreachable!()), 1024);
+        let pro = "AMD Radeon AI PRO R9700 (RADV GFX1201)";
+        for name in [xtx, pro] {
+            assert_eq!(server_chunk(name, PrefillFormat::F16, || true), 2048);
+            assert_eq!(server_chunk(name, PrefillFormat::F16, || false), 1024);
+            for f in [PrefillFormat::Split, PrefillFormat::Dense] {
+                assert_eq!(server_chunk(name, f, || unreachable!()), 1024);
+            }
         }
-        for name in ["RX 7900 XT", "RX 7900 XTXM", "AMD Radeon AI PRO R9700"] {
+        assert_eq!(v7_layout(Some(xtx), 16384), cfg!(feature = "kv-sweep"));
+        assert!(!v7_layout(Some(pro), 16384));
+        for batch in [LARGE, 4096, AUTO_BATCH] {
+            assert!(v7_layout(None, batch));
+            assert!(v7_layout(Some(pro), batch));
+            assert_eq!(v7_layout(Some(xtx), batch), batch == AUTO_BATCH);
+        }
+        for width in [0, 1024, 6144, 8193] {
+            assert!(!v7_layout(None, width));
+        }
+        for name in [
+            "RX 7900 XT",
+            "RX 7900 XTXM",
+            "AMD Radeon AI PRO R9700",
+            "AMD Radeon AI PRO R9700X (RADV GFX1201)",
+            "AMD Radeon AI PRO R9700 (RADV GFX1200)",
+            "AMD Radeon RX 9070 XT (RADV GFX1201)",
+        ] {
             assert_eq!(
                 server_chunk(name, PrefillFormat::F16, || unreachable!()),
                 1024

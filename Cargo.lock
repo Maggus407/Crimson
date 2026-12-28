@@ -726,6 +726,7 @@ dependencies = [
 name = "gguf"
 version = "0.3.0"
 dependencies = [
+ "libc",
  "memmap2",
  "stdio",
 ]

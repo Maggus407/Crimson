@@ -106,7 +106,8 @@ requires zero cached tokens and the expected rendered count for each request in 
 For larger-chunk candidates, run the server with `PF_MAX_TOK=2048` and use the same `long` protocol
 and five seeds. The allocator checks the device budget at load. Compare against 1,024 on the same
 build to isolate chunk size from other changes. The standalone library defaults to 1,024. The server
-selects 2,048 on an RX 7900 XTX with F16 prefill when the memory budget permits it, otherwise 1,024.
+selects 2,048 on an RX 7900 XTX or Radeon AI PRO R9700 (RADV GFX1201) with F16 prefill
+when the memory budget permits it. The fallback is 1,024.
 Record the actual chunk from the server log and use the same setting for the
 [seven-set quality check](../tools/q91b/README.md). To test the MTP transition, run
 `prefill_mtp` with `PF_MTP_CHUNK=2048`, `PF_MTP_PROMPT=2176`, and `PF_MAX_TOK=2048`.
@@ -255,7 +256,8 @@ the correctness of a new quant. Validate that quant against its own reference an
 
 ### Expert batches
 
-Compatible XTX loads now default to joining the routed expert work for successive
+Compatible RX 7900 XTX and Radeon AI PRO R9700 (RADV GFX1201) loads
+default to joining the routed expert work for successive
 2,048-token F16 chunks. Set `PF_XTX_PREFILL=0` for both arms when reproducing
 the original batching comparison. For a V7 comparison, keep the same admitted
 8,192-token batch in both arms and vary only `PF_XTX_PREFILL=0` or `1`. An explicit `4096` or `8192` also allows
@@ -264,6 +266,25 @@ experts, at least 6,208 KV cells beyond the batch, and room for device scratch,
 BAR inputs and host gathers. The server tries smaller batches down to a single
 chunk. Check the planned `batch` in `--print-plan` and the effective
 `meta.engine.prefill_batch_tokens` after load. The latter is null before load.
+
+Select the R9700 explicitly with `--device` in both arms. Compare the
+previous server to the new automatic layout as a separate experiment.
+To reproduce the earlier settings on the new binary, use
+`PF_MAX_TOK=1024 PF_BATCH_TOK=0 PF_XTX_PREFILL=0 PF_PLE_READAHEAD=0`.
+Check the exact RADV device name, the effective sizes and `xtx_prefill`
+in the loaded model metadata.
+Use `PF_MAX_TOK=2048` in both arms for a batch-only or V7-only comparison.
+For a smaller R9700 V7 comparison, fix `PF_BATCH_TOK=4096` or `PF_BATCH_TOK=0`
+in both arms. Check the effective width even with an explicit limit. Time
+disconnects at different offsets during prefill and verify a fresh prompt
+and a cached continuation after each cancellation series.
+
+Leave `PF_PLE_READAHEAD` unset for the default comparison. Test host table
+read-ahead separately on Linux x86-64 with `0` and `1` on the same build.
+Record initial page residency, startup prefetch and locking, and CPU thread
+count. Repeat with distinct follow-up prompts and a fully cached table.
+Keep the same number of new prompt tokens in both runs. A prompt cache hit
+can skip the gather entirely. Avoid flushing the system page cache.
 
 For V7, compare each workload on the same binary and device. Match identical
 rendered prompt IDs, cache state, sampling, output IDs and MTP counts. Check

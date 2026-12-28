@@ -1,4 +1,4 @@
-//! Automatic XTX F16 prefill. Keep the prepared BA producer and reader together.
+//! Automatic V7 F16 prefill. Keep the prepared BA producer and reader together.
 use super::*;
 
 pub(super) fn enabled(gpu: &Gpu) -> bool {
@@ -9,8 +9,7 @@ pub(super) fn enabled(gpu: &Gpu) -> bool {
 // the live allocation only include staging when the kernels can use it.
 pub(super) fn eligible(name: Option<&str>, chunk: u32, batch: u32) -> bool {
     chunk == 2048
-        && (batch == 8192 || super::borrow::enabled(batch))
-        && name.is_none_or(chunk::is_xtx)
+        && chunk::v7_layout(name, batch)
         && prefill_format() == PrefillFormat::F16
         && matches!(
             std::env::var("PF_XTX_PREFILL").as_deref(),
@@ -101,7 +100,8 @@ impl Prefill {
 }
 
 impl Decoder<'_> {
-    /// Whether a given admitted layout selects the XTX F16 kernels.
+    /// Whether the admitted layout selects the V7 F16 kernels. The public
+    /// field identifies the kernel family, independently of the card name.
     pub fn xtx_prefill_for(name: &str, chunk: u32, batch: u32) -> bool {
         eligible(Some(name), chunk, batch)
     }

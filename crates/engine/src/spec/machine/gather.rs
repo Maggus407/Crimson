@@ -7,6 +7,9 @@ use rayon::prelude::*;
 // Enough tokens to reuse local bigrams while leaving several tasks per chunk.
 const TILE: usize = 128;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod pages;
+
 pub(super) fn prompt(
     w: &Weights,
     ids: &[u32],
@@ -21,6 +24,8 @@ pub(super) fn prompt(
     let len = n * ple::WIDTH;
     dst.reserve_exact(len.saturating_sub(dst.len()));
     dst.resize(len, 0.0);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pages::advise(w, ids, pos, &mut dst);
     dst.par_chunks_mut(TILE * ple::WIDTH)
         .enumerate()
         .for_each(|(i, part)| {
@@ -39,12 +44,35 @@ pub(super) fn prompt(
     dst
 }
 
-pub(super) fn window(w: &Weights, history: &[u32], ids: &[u32], dst: &mut Vec<f32>) {
-    assert!(ids.len() <= MAX_VERIFY_COLS);
-    let len = ids.len().max(MAX_COLS) * ple::WIDTH;
-    dst.reserve_exact(len.saturating_sub(dst.len()));
-    dst.resize(ids.len() * ple::WIDTH, 0.0);
-    ple::window_into(w, history, ids, dst);
+/// Page-cache observations belong to one generation, including when
+/// two requests take turns on the same thread.
+#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), derive(Default))]
+pub(super) struct WindowHints {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    probe: Option<pages::Probe>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Default for WindowHints {
+    fn default() -> Self {
+        Self {
+            probe: pages::enabled().then(pages::Probe::default),
+        }
+    }
+}
+
+impl WindowHints {
+    pub(super) fn window(&mut self, w: &Weights, history: &[u32], ids: &[u32], dst: &mut Vec<f32>) {
+        assert!(ids.len() <= MAX_VERIFY_COLS);
+        let len = ids.len().max(MAX_COLS) * ple::WIDTH;
+        dst.reserve_exact(len.saturating_sub(dst.len()));
+        dst.resize(ids.len() * ple::WIDTH, 0.0);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(probe) = &mut self.probe {
+            probe.observe(|| pages::window(w, history, ids, dst));
+        }
+        ple::window_into(w, history, ids, dst);
+    }
 }
 
 #[test]
@@ -84,7 +112,8 @@ fn parallel_tiles_resumes_and_rejected_drafts_match_original_gathers() {
         );
     }
     let mut win = Vec::new();
-    window(&w, &ids[..127], &[7; MAX_VERIFY_COLS], &mut win);
+    let mut hints = WindowHints::default();
+    hints.window(&w, &ids[..127], &[7; MAX_VERIFY_COLS], &mut win);
     let ptr = win.as_ptr();
     // The rejected suffix and any old bytes in the larger window are discarded.
     for (pos, n) in [
@@ -94,7 +123,7 @@ fn parallel_tiles_resumes_and_rejected_drafts_match_original_gathers() {
         (1025, 4),
         (121, MAX_VERIFY_COLS),
     ] {
-        window(&w, &ids[..pos], &ids[pos..pos + n], &mut win);
+        hints.window(&w, &ids[..pos], &ids[pos..pos + n], &mut win);
         assert_eq!(ptr, win.as_ptr());
         assert!(
             win.iter()

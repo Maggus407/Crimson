@@ -122,10 +122,11 @@ Environment
   CRIMSON_ADAPTIVE_MTP  1 shortens repeated unsuccessful solo MTP rounds outside tool calls.
   PF_F16               prefill format when --prefill is omitted
   PF_MAX_TOK           prompt tokens per prefill chunk, a multiple of 64 up to 2048.
-                       Default 2048 on RX 7900 XTX with f16 and enough VRAM, otherwise 1024.
-  PF_BATCH_TOK         routed expert batch limit (auto, 0, 4096 or 8192). Auto on compatible XTX F16 loads.
-  PF_XTX_PREFILL       V7 on the RX 7900 XTX (default 1). Set 0 to disable and restore the old batch default.
-                       Auto tries 8192, then 4096 on RX 7900 XTX with 2048-token f16 chunks.
+                       Defaults to 2048 on RX 7900 XTX or R9700 (RADV GFX1201) with F16 and enough VRAM, otherwise 1024.
+  PF_BATCH_TOK         routed expert batch limit (auto, 0, 4096 or 8192). Default is auto.
+                       Auto tries 8192, then 4096 for 2048-token F16 chunks on both cards.
+  PF_PLE_READAHEAD     1 hints cold PLE pages for 8192-token batches and decode windows on Linux x86-64 (default 0).
+  PF_XTX_PREFILL       V7 on the RX 7900 XTX or R9700 (RADV GFX1201), default 1. Set 0 to disable and restore the old batch default.
 
 The model is opened at start and loaded into VRAM by the first chat request (--preload: at start).
 ",$extra)};
@@ -305,10 +306,12 @@ pub fn address(host: &str, port: &str) -> String {
 /// Check the prefill and cache overrides before decoder construction to report errors at
 /// start and not a panic at the first request.
 pub fn check_prefill_chunk() -> Result<(), String> {
-    if let Ok(v) = std::env::var("PF_XTX_PREFILL")
-        && !matches!(v.as_str(), "0" | "1")
-    {
-        return Err(format!("PF_XTX_PREFILL = {v}: expected 0 or 1"));
+    for key in ["PF_XTX_PREFILL", "PF_PLE_READAHEAD"] {
+        if let Ok(v) = std::env::var(key)
+            && !matches!(v.as_str(), "0" | "1")
+        {
+            return Err(format!("{key} = {v}: expected 0 or 1"));
+        }
     }
     if let Ok(v) = std::env::var("PF_BATCH_TOK")
         && !matches!(v.as_str(), "auto" | "0" | "4096" | "8192")

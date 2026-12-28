@@ -105,7 +105,11 @@ fn math(h: &mut Fields) {
                 ))
                 && !matches!(
                     k,
-                    b"PF_F16" | b"PF_MAX_TOK" | b"PF_BATCH_TOK" | b"PF_XTX_PREFILL"
+                    b"PF_F16"
+                        | b"PF_MAX_TOK"
+                        | b"PF_BATCH_TOK"
+                        | b"PF_XTX_PREFILL"
+                        | b"PF_PLE_READAHEAD"
                 )
         })
         .collect();

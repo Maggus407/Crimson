@@ -2,6 +2,8 @@
 
 use super::*;
 mod positioned;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod read_ahead;
 
 impl GgufFile {
     /// Metadata of the original descriptor used for mapping and streaming,

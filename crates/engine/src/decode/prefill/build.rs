@@ -145,7 +145,15 @@ impl Prefill {
         .then(|| grids::gate_up(gpu))
         .transpose()?;
         if fast {
-            eprintln!("engine: XTX prefill enabled (2048/{}, F16)", pf_batch());
+            let family = if chunk::is_xtx(&gpu.name) {
+                "XTX"
+            } else {
+                "R9700 V7"
+            };
+            eprintln!(
+                "engine: {family} prefill enabled (2048/{}, F16)",
+                pf_batch()
+            );
         }
         Ok(Prefill {
             narrow: borrow::enabled(pf_batch())

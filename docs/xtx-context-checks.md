@@ -177,7 +177,7 @@ The guarded launcher clears inherited overrides. Serve mode tries the engine def
 "${launcher[@]}" --action capacity --tokens 1000000 --pages 280 --xtx-prefill --timeout 1800 --out "$OUT/million-xtx"
 ```
 
-The optimized path requires an RX 7900 XTX, F16 prefill, a 2,048-token chunk and an 8,192-token batch. It pairs the prepared GDN gates with the matching scan, packs normalized outputs, uses a register-based hyper-connection mixer, and pools aligned indexer groups in parallel. Unaligned positions retain serial pooling. The MTP pass builds keys and values without computing unused queries.
+This launcher requires an RX 7900 XTX, F16 prefill, a 2,048-token chunk and an 8,192-token batch for V7. The [R9700 server defaults](server.md#prefill-chunk-size) are separate. It pairs the prepared GDN gates with the matching scan, packs normalized outputs, uses a register-based hyper-connection mixer, and pools aligned indexer groups in parallel. Unaligned positions retain serial pooling. The MTP pass builds keys and values without computing unused queries.
 
 For host-resident IQ4_XS Gate/Up and Q4_K Down weights the batch planner reserves 68 MiB for two alternating staging banks. Existing space before the residual can cover part of this allocation. No staging bank survives the expert pass. The KV sweep pool belongs to the attention rings and remains separate. Declining the optimized path retains the usual expert kernels. Recheck the heap plan and the physical reserve with the chosen setting. Short-prompt throughput does not predict million-token latency.
 

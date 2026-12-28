@@ -13,7 +13,7 @@ impl Gen<'_> {
             return Err(gpu::Error::Missing("not a fresh private head".into()));
         }
         let at = self.pos0;
-        gather::window(
+        self.hints.window(
             self.w,
             &self.seq[..at],
             &self.seq[at..=at],

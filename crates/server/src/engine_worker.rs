@@ -28,6 +28,7 @@ pub(crate) mod disk;
 pub(crate) mod disk;
 mod held;
 mod jobs;
+mod ple;
 mod request;
 use request::failure;
 pub mod resources;
@@ -300,31 +301,7 @@ fn session(
         for l in memory.lines() {
             eprintln!("engine: {l}");
         }
-        let w = w.clone();
-        pin = Some(std::thread::spawn(move || {
-            let t = Instant::now();
-            if gpu::paged_ple() {
-                return false;
-            }
-            let bytes = w.model.files[w.ple_table.t.shard].mmap.len() as u64;
-            if gpu::available_ram().is_some_and(|free| free < bytes.saturating_add(1 << 30)) {
-                eprintln!(
-                    "engine: n-gram table not locked (insufficient available RAM for the shard and 1 GiB reserve)"
-                );
-                return false;
-            }
-            let r = w.model.lock(&w.ple_table.t);
-            match &r {
-                Ok(()) => eprintln!(
-                    "engine: n-gram table locked in RAM after {:.1} s",
-                    t.elapsed().as_secs_f64()
-                ),
-                Err(e) => eprintln!(
-                    "engine: n-gram table not locked ({e}); raise LimitMEMLOCK for this service"
-                ),
-            }
-            r.is_ok()
-        }));
+        pin = Some(ple::pin(w.clone()));
     }
     if result.is_ok() {
         let mut shop = run::Shop {

@@ -84,6 +84,7 @@ records at both depths. Two answers used outdated values.
 
 </details>
 
+[Radeon AI PRO R9700 prefill](docs/benchmarks.md#radeon-ai-pro-r9700-prefill) ·
 [Benchmark settings](docs/benchmarks.md) ·
 [Vision results](docs/benchmarks.md#vision) ·
 [Other Radeon cards (experimental)](docs/setup.md#smaller-rdna3-cards)

@@ -3,6 +3,19 @@
 Measurements and the history of every subsystem are in `TODO.md` and `TODO-history.md`; this file lists
 what changes for someone who uses the engine.
 
+## Unreleased
+
+- Select the Radeon AI PRO R9700 on RADV GFX1201 with `--device` to
+  use V7 prefill automatically. When memory permits, the server uses
+  2,048-token F16 chunks. It tries expert batches of 8,192 tokens, then
+  4,096, then a single chunk. Smaller batches shorten the wait after
+  cancellation. See the
+  [measurements and controls](docs/benchmarks.md#radeon-ai-pro-r9700-prefill).
+- On Linux x86-64, set `PF_PLE_READAHEAD=1` to request missing pages of
+  the bundled IQ4_NL n-gram table ahead of CPU reads. This can help the
+  first request when the table is cold and slow down later requests.
+  It is off by default.
+
 ## 0.3.0
 
 - Experimental long contexts now include 384K, 512K, 768K and 1M tokens.

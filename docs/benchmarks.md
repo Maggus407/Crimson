@@ -95,6 +95,223 @@ both returned two obsolete values. The code review and prose prompts differ
 from the five coding tickets. Small differences between workloads or layouts
 need more samples. Long-duration validation of this policy is pending.
 
+## Radeon AI PRO R9700 prefill
+
+On one 32 GB Radeon AI PRO R9700 reported as
+`AMD Radeon AI PRO R9700 (RADV GFX1201)`, the server can now use V7 with
+2,048-token F16 chunks and an 8,192-token expert batch. The table compares
+the default settings in Crimson 0.3.0 (1,024 tokens at a time) with the
+new settings on the same card.
+We selected the R9700 with `--device` and used Mesa 26.2.4,
+Qwen4-35B-A3B UD-IQ4_XS and `RAYON_NUM_THREADS=8`. Automatic device
+selection still targets RDNA3. The general warning for other cards remains.
+
+| Workload | Prompt tokens | Prefill, previous → new (tok/s) | Change | First token, previous → new (ms) | Decode, previous → new (tok/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| copy | 1,307 | 3,500 → 4,347 | +24.2% | 381.8 → 309.0 | 233.4 → 233.3 |
+| long | 19,505 | 3,681 → 5,077 | +37.9% | 5,308.0 → 3,851.4 | 244.8 → 244.5 |
+| reason | 407 | 2,961 → 3,115 | +5.2% | 146.9 → 140.1 | 223.9 → 223.3 |
+
+These are medians of 20 uncached requests per workload and build. On
+December 28, 2026 we ran five seeds twice in each order across eight fresh
+server processes. We used automatic clocks, 131,072 positions, one sequence,
+Q8 KV, MTP depth 2 and all experts on the GPU. Each answer had 512 tokens.
+The client warmed up each server before timing. Output hashes, completion
+lengths and draft counts matched. Peak VRAM use rose from 21,613 to
+22,204 MiB. These measurements apply to the R9700. The RX 7900 XTX
+already used V7 for this layout.
+
+For the long workload, median server time for the complete 512-token answer
+fell from 7.39 to 5.93 seconds. Most of the time saved came before
+the first token. The small differences in decode rate changed direction
+when we reversed the startup order.
+
+A separate length sweep paired code and prose in both orders at eight
+input sizes. The server produced the same token IDs and made the same
+draft decisions in all 32 comparisons. Times are medians per build.
+Percentages are medians of the changes in each pair.
+
+| New positions | Output tokens | Prefill, previous → new (ms) | Prefill rate | Decode rate |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 64 | 83.0 → 80.6 | +2.71% | -0.14% |
+| 512 | 64 | 156.9 → 148.7 | +5.50% | -0.09% |
+| 2,048 | 64 | 519.3 → 435.3 | +19.29% | +0.05% |
+| 4,096 | 64 | 1,063.0 → 793.5 | +34.08% | -0.13% |
+| 8,192 | 64 | 2,155.0 → 1,576.7 | +36.77% | -0.12% |
+| 8,479 | 64 | 2,273.2 → 1,693.4 | +34.24% | -0.11% |
+| 32,768 | 32 | 8,774.1 → 6,428.9 | +36.45% | +0.08% |
+| 65,536 | 32 | 17,812.4 → 13,067.4 | +36.31% | +0.05% |
+
+At 65,536 new positions, median prefill time fell from 17.81 to 13.07 seconds.
+Reported decode includes the wait from the end of prefill to the first
+token. At that input length, the median change in this wait was +0.01 ms.
+The time for the remaining 31 tokens changed by -0.07 ms.
+
+In a separate cache test, we ran eight fresh servers in both orders.
+For 16 warm long requests per build, the server reused 19,504 of 19,505
+positions. Median time to the first token was 15.74 ms before and 15.94 ms
+after. All four comparisons showed a small increase on cache hits for
+this workload. Median time for the complete cached response went from
+2.161 to 2.158 seconds.
+
+### Long prompts with a tiered KV cache on the R9700
+
+We also timed code and prose with 262,144 configured positions and
+106,496 positions in the GPU ring. Each row represents two matched
+pairs with fresh prompts. The previous build ran first for 64-token
+answers. The new build ran first for the longer answers. Order and
+answer length changed together. These tests do not establish results
+at 500K or 1M.
+
+| New positions | Output tokens | Prefill rate | Reported decode | Rate after first token | Time saved to first visible text |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 131,072 | 64 | +35.30% | -2.50% | +0.10% | 9.51 s |
+| 196,608 | 64 | +34.29% | -2.36% | +0.04% | 14.38 s |
+| 261,887 | 64 | +33.51% | -1.79% | +0.31% | 19.31 s |
+| 131,072 | 512 | +35.89% | -0.13% | +0.23% | 9.65 s |
+| 196,608 | 512 | +34.38% | -0.17% | +0.13% | 14.42 s |
+| 261,887 | 192 | +33.56% | -0.75% | +0.00% | 19.34 s |
+
+Changes are medians of paired differences or percentages. We timed
+the first nonblank text at a streaming client on the same host.
+All 12 pairs matched on output token IDs and draft decisions.
+The first 64 output IDs also matched across answer lengths.
+
+The server counts the first generation round in its decode rate.
+This round took a median 7.26 ms longer across the 12 pairs.
+The total for subsequent rounds changed by -0.84 ms.
+In a separate check on the new build, the first round after 8,192
+new positions took 7.16 ms longer with an 8,192-token batch than with
+the old 1,024-token setting. After 8,479 positions the difference
+fell to 0.07 ms. Both input lengths saved about 0.58 seconds overall.
+This pattern is consistent with the final group of KV cells moving
+to host memory at the start of generation when prefill ends on a
+batch boundary.
+
+### Output and reference checks on the R9700
+
+Both servers returned the requested values on all 24 retrieval cases,
+including prompts with contradicting distractors. Output tokens,
+draft decisions and reused prefix lengths matched on every case.
+The longest rendered input had 122,030 tokens. In 18 separate checks
+of batching against individual chunks, the final residuals and
+continuations matched, including restores at 48 checkpoints.
+
+The [seven-set quality check](../tools/q91b/README.md) passed six sets
+on **both** builds. With Q8 KV and F16 prefill, the previous 1,024-token
+chunks and the new 2,048-token chunks produced byte-identical logits
+for all seven sets. On `text-deep`, each build agreed with the frozen
+llama.cpp Vulkan reference on 487 of 512 top choices. The CPU reference
+agreed on 490. Both builds met the mean KL limit for this set and the
+pooled loss criterion across 6,971 targets. The top-choice requirement
+remains unmet. This logit test feeds individual chunks. The separate
+batch comparisons above cover the joined expert work.
+
+### Choosing an expert batch on the R9700
+
+Larger batches can keep a server slot busy longer after a client disconnects.
+The table shows two tests on the same card. The first kept 2,048-token
+chunks, 131,072 positions and a full-size KV ring. At each batch size we
+changed only `PF_XTX_PREFILL` between `0` and `1`. We used the same six
+prompts in both orders. Each prompt had 2,049 to 16,385 tokens with
+no cache hits. Prefill processed all but the last token. The server
+generated 64 tokens per request. Rates show the median of the six
+paired changes with V7 enabled in each order. All 36 pairs matched
+on output tokens and draft decisions.
+
+| Batch | Prefill, control first | Prefill, V7 first | Decode, control first | Decode, V7 first | Longest wait after disconnect |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 | +8.7% | +8.9% | -0.05% | -0.14% | 1.47 s |
+| 4,096 | +8.6% | +8.6% | +0.09% | -0.22% | 0.72 s |
+| 2,048 | +7.7% | +7.8% | -0.10% | +0.12% | 0.40 s |
+
+The last column comes from 16 disconnects per size at eight different
+points during prefill of a 16,385-token input. The previous 1,024-token
+default took up to 0.27 s in this sample. After each series, a fresh request
+and a cached continuation matched their pre-test outputs. Actual waits
+depend on the input and hardware. Set `PF_BATCH_TOK=4096` to cap the batch
+or `PF_BATCH_TOK=0` to use a single chunk. Both keep V7 on the R9700.
+
+With V7 on throughout, the 4,096 cap gave up 2.1% of the prefill rate
+compared with 8,192 and reduced peak VRAM use by 266 MiB. A single chunk
+gave up 12.3% and saved 396 MiB. These are median paired rate changes
+for the same six prompts in two runs with reversed batch order. Peak
+memory is the maximum observed at each size.
+
+### Optional read-ahead for a cold host table
+
+On Linux x86-64, `PF_PLE_READAHEAD=1` asks the kernel for missing pages
+of the bundled n-gram table before reading rows. This setting is off by
+default. A validation build disabled startup prefetch and locking to test
+a cold table. Production builds retain both.
+
+With less than 0.01% of the table resident initially and V7 enabled in both
+runs, median prefill fell from 4.30 to 3.38 s with hints. Total request time
+fell from 6.58 to 5.65 s. Each of four prompts (two code and two prose)
+processed 16,384 new positions and generated 512 tokens. We averaged
+both orders per prompt before taking the median.
+
+The second pass processed the full prompt again with its rows cached.
+Prefill took 3.162 s without hints and 3.163 s with hints.
+
+We also ran four paired sequences starting from a cold table. Each
+sequence used six different prompts, followed by a repeat of the first.
+Every request processed 16,384 new positions and generated 256 tokens.
+After the first prompt, the five distinct follow-ups together took
+4.8% longer with hints (median paired change). All four pairs showed
+a slowdown. Across the entire seven-request sequence, three pairs
+were slower and one was faster. Median time rose 0.7%. Measure your own
+follow-up requests before enabling this option.
+The cold-table and default-server gains cannot be added.
+
+Check [the effective settings](server.md#prefill-chunk-size) after loading
+the model. The [comparison protocol](../bench/PROTOCOL.md#expert-batches)
+describes the memory, parity and override checks.
+
+## RX 7900 XTX comparison with 0.3.0
+
+In a separate RX 7900 XTX check at 131,072 positions, output
+hashes matched on all 60 pairs. With ten uncached requests per workload
+and build, prefill rates changed by -0.08% for copy, -0.23% for long and
+-0.10% for reason. The direction for long reversed with startup order.
+For reason, nine of ten paired rates were lower. Median paired first-token
+latency rose by 0.09 ms. These observations come from two server pairs.
+
+We repeated the comparison on the same XTX with eight more server starts.
+Both versions used the existing V7 layout with 2,048-token chunks and
+8,192-token batches. The repeat added four uncached server pairs,
+two in each order, and two pairs with caching enabled. All 90
+additional request pairs matched on output hashes, completion lengths,
+cache reuse and draft counts.
+
+The XTX ran with high GPU clocks. In both tests, every server reported
+that it could not lock the n-gram table in host memory. The requests
+used the normal file cache. A fresh request here means that the server
+reused no prompt tokens.
+
+The table reports changes from the previous build. Each repeat column
+compares medians over 20 fresh requests per workload and build. The last
+two columns include the original ten requests as well.
+
+| Workload | Repeat prefill | Repeat decode | Repeat time to first token | All runs prefill | All runs decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| copy | +0.066% | -0.121% | -0.013% | +0.065% | -0.068% |
+| long | +0.013% | +0.092% | -0.004% | +0.069% | +0.102% |
+| reason | -0.254% | +0.027% | +0.161% | -0.207% | -0.004% |
+
+For the 407-token reasoning prompt, prefill was slower in all six
+server pairs and in 25 of 30 comparisons with the same seed. Median
+prefill time rose from 98.25 to 98.45 ms. The median paired increase
+in time to the first token was 0.145 ms. Median total time for
+the 512-token answer went from 1,746.04 to 1,746.44 ms.
+
+Copy decode also had a lower median in all six server pairs.
+The rate fell in 15 of 30 individual comparisons with the same seed.
+On cache hits, the changes in median decode rate ranged from
+-0.026% to +0.055% across the three workloads, with 16 hits per
+workload and build. The XTX already used this layout on 0.3.0.
+These measurements do not establish a speedup on the XTX.
+
 ## XTX prefill and long context
 
 The following December 19 measurements predate expert replication.

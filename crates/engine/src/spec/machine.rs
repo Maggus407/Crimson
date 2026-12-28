@@ -77,6 +77,7 @@ pub struct Gen<'a> {
     spare: Vec<f32>,
     /// Shared by quiet steps, plain steps and draft verification in this generation.
     window_ple: Vec<f32>,
+    hints: gather::WindowHints,
     /// Rounds: every token with a known id; `seq[pos0]` is the next one the trunk decodes.
     seq: Vec<u32>,
     pos0: usize,
@@ -158,6 +159,7 @@ impl<'a> Gen<'a> {
             ahead: None,
             spare: Vec::new(),
             window_ple: Vec::new(),
+            hints: gather::WindowHints::default(),
             seq: Vec::new(),
             pos0: np - 1,
             eog: false,
@@ -360,22 +362,19 @@ impl<'a> Gen<'a> {
             if spec {
                 dec.draft(prompt[pos], pos as u32, 0)?;
             }
-            if cfg.prompt_window && !want_chunk && left > MAX_COLS && !self.crosses_header(pos) {
-                let ids = &prompt[pos..pos + MAX_COLS];
-                gather::window(self.w, &prompt[..pos], ids, &mut self.window_ple);
+            let multi =
+                cfg.prompt_window && !want_chunk && left > MAX_COLS && !self.crosses_header(pos);
+            let count = if multi { MAX_COLS } else { 1 };
+            let ids = &prompt[pos..pos + count];
+            self.hints
+                .window(self.w, &prompt[..pos], ids, &mut self.window_ple);
+            if multi {
                 dec.window_quiet(ids, pos as u32, &self.window_ple)?;
                 dec.accept(MAX_COLS as u32);
-                self.pos += MAX_COLS;
             } else {
-                gather::window(
-                    self.w,
-                    &prompt[..pos],
-                    &prompt[pos..=pos],
-                    &mut self.window_ple,
-                );
                 dec.step_quiet(prompt[pos], pos as u32, &self.window_ple)?;
-                self.pos += 1;
             }
+            self.pos += count;
             let pos = self.pos;
             if self.plan.due(cfg.ckpt_every, pos, self.last_ck, np)
                 || (cfg.ckpt_every > 0 && self.hdrs.contains(&pos) && pos < np - 1)
