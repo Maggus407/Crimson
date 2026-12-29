@@ -124,7 +124,10 @@ impl Options {
     }
 
     pub(crate) fn solo_candidate(&self) -> bool {
-        self.allow_wide()
+        // The solo XTX profile (12-column verifier, three drafts) is slower than the two-draft
+        // default on the Windows AMD driver; CRIMSON_W12=1 still requests it there.
+        !cfg!(windows)
+            && self.allow_wide()
             && self.seqs == 1
             && self.ctx <= 262144
             && !self.side_enabled()
@@ -294,7 +297,7 @@ mod tests {
             reserve: 4000 << 20,
         });
         opt.suffix = Some(spec::suffix::SuffixPolicy::auto([1, 2, 3, 4]));
-        assert!(opt.solo_candidate());
+        assert_eq!(opt.solo_candidate(), !cfg!(windows));
         opt.seqs = 2;
         assert!(!opt.solo_candidate());
         opt.seqs = 1;
@@ -307,7 +310,7 @@ mod tests {
         let mut opt = Options::serving();
         assert!(!opt.solo_candidate());
         opt.suffix = Some(spec::suffix::SuffixPolicy::auto([1, 2, 3, 4]));
-        assert_eq!(opt.solo_candidate(), !opt.side_enabled());
+        assert_eq!(opt.solo_candidate(), !opt.side_enabled() && !cfg!(windows));
         opt.seqs = 2;
         assert!(!opt.solo_candidate());
         opt.seqs = 1;

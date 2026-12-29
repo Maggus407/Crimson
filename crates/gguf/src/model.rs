@@ -245,15 +245,20 @@ impl Model {
             .ok()?;
         Some(Prefetch(owner, Some(worker)))
     }
-    /// Pins the shard that holds `t` in RAM (`mlock` of its whole mapping: what is not cached yet is
-    /// read, and memory pressure cannot evict it afterwards). Meant for the n-gram table, which is its
-    /// shard. Fails with the OS error when `RLIMIT_MEMLOCK` is too small.
+    /// Pins the shard that holds `t` in RAM (`mlock` of its whole mapping on Unix, `VirtualLock` on
+    /// Windows: what is not cached yet is read, and memory pressure cannot evict it afterwards).
+    /// Meant for the n-gram table, which is its shard. Fails with the OS error when `RLIMIT_MEMLOCK`
+    /// is too small, or on Windows when the working set cannot be raised.
     pub fn lock(&self, t: &TensorInfo) -> std::io::Result<()> {
         #[cfg(unix)]
         {
             self.files[t.shard].mmap.lock()
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            pin_windows::lock(&self.files[t.shard].mmap)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = t;
             Err(std::io::ErrorKind::Unsupported.into())
@@ -265,7 +270,11 @@ impl Model {
         {
             self.files[t.shard].mmap.unlock()
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            pin_windows::unlock(&self.files[t.shard].mmap)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = t;
             Err(std::io::ErrorKind::Unsupported.into())
@@ -282,5 +291,50 @@ impl Model {
         let rb = t.ty.row_bytes(t.row_len()) as usize;
         let d = self.data(t);
         &d[r0 as usize * rb..(r0 + n) as usize * rb]
+    }
+}
+
+#[cfg(windows)]
+mod pin_windows {
+    use std::ffi::c_void;
+    use std::io::{Error, Result};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetProcessWorkingSetSize(process: *mut c_void, min: usize, max: usize) -> i32;
+        fn VirtualLock(addr: *const c_void, size: usize) -> i32;
+        fn VirtualUnlock(addr: *const c_void, size: usize) -> i32;
+    }
+
+    /// `mlock` for a read-only view. VirtualLock allows locking only up to the process's minimum
+    /// working set, so it is raised to the view size (plus overhead) first; Windows caps it at
+    /// what fits in RAM. The maximum is set 1 GiB above.
+    pub(super) fn lock(map: &memmap2::Mmap) -> Result<()> {
+        let len = map.len();
+        let min = len.saturating_add(16 << 20);
+        // SAFETY: the mapping is live, read-only and owned by this process; both calls accept
+        // any range of it.
+        unsafe {
+            let process = GetCurrentProcess();
+            if SetProcessWorkingSetSize(process, min, min.saturating_add(1 << 30)) == 0 {
+                return Err(Error::last_os_error());
+            }
+            if VirtualLock(map.as_ptr().cast(), len) == 0 {
+                return Err(Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn unlock(map: &memmap2::Mmap) -> Result<()> {
+        // SAFETY: the range was locked by `lock` and the mapping is still live.
+        unsafe {
+            if VirtualUnlock(map.as_ptr().cast(), map.len()) == 0 {
+                return Err(Error::last_os_error());
+            }
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), 1 << 20, 64 << 20);
+        }
+        Ok(())
     }
 }

@@ -7,7 +7,7 @@
 
 <p align="center">
   <strong>Run Qwen4-35B-A3B on a single Radeon. Work with your code from the terminal.</strong><br>
-  Up to 1 million tokens of context on the RX 7900 XTX (experimental) · Linux · Rust · Vulkan<br>
+  Up to 1 million tokens of context on the RX 7900 XTX (experimental) · Linux · Windows 11 (HTTP server only) · Rust · Vulkan<br>
   Experimental support for <a href="docs/setup.md#smaller-rdna3-cards">other RDNA3 cards</a>, including the RX 7900 XT and RX 7800 XT
 </p>
 
@@ -32,6 +32,8 @@ the prompt and answer together. The input column shows how much of that
 space the prompt actually used. At **249,978 input tokens**, the new
 256K daily profile generated **292.8 tok/s** on the source code
 task. It took **41.44 s** to read the prompt and return the first token.
+These are Linux (Mesa RADV) results; Windows 11 numbers are in the
+[benchmarks](docs/benchmarks.md#windows-11).
 
 | Workload | Window and profile | Input tokens | Output tokens | Prefill | First output | Decode |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -129,6 +131,7 @@ response included the three requested audit numbers.
 </details>
 
 [Radeon AI PRO R9700 prefill](docs/benchmarks.md#radeon-ai-pro-r9700-prefill) ·
+[Windows 11](docs/benchmarks.md#windows-11) ·
 [Benchmark settings](docs/benchmarks.md) ·
 [Vision results](docs/benchmarks.md#vision) ·
 [Other Radeon cards (experimental)](docs/setup.md#smaller-rdna3-cards)
@@ -144,6 +147,10 @@ two-draft profiles are still available.
    Choose the **poll** archive, verify its checksum and extract it. Keep the binaries together.
 2. Download both model files into `~/Downloads/` with their original names.
    [Part 1 · 20.5 GB][part1] · [Part 2 · 11.5 GB][part2] · [Checksums and setup](docs/setup.md#get-the-model)
+
+The release archive and the `crimson` terminal are Linux x86-64. On Windows 11 only the HTTP
+server is supported; build `crimson-server.exe` from source as described under
+[Windows](docs/setup.md#windows).
 
 <details>
 <summary>Build from source</summary>
@@ -180,6 +187,8 @@ All performance figures above use a single GPU.
 From the extracted release or build directory, run `./crimson` to try the terminal there.
 To use the command in any project, keep the bundle in a permanent location and link the
 launcher once. Skip this step if `crimson` is already on your `PATH`.
+The `crimson` terminal and CLI are Linux only; on Windows 11 run `crimson-server.exe` and use
+the HTTP API, see [Windows](docs/setup.md#windows).
 
 ```sh
 mkdir -p "$HOME/.local/bin"

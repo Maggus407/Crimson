@@ -1,8 +1,26 @@
 //! Compiles every `kernels/*.comp` to SPIR-V and generates `kernels.rs` with one `pub const` per shader.
 use std::{env, fmt::Write, fs, path::PathBuf, process::Command};
 
+fn validator() -> String {
+    if let Ok(v) = env::var("GLSLANG_VALIDATOR")
+        && !v.is_empty()
+    {
+        return v;
+    }
+    for name in ["glslangValidator", "glslang"] {
+        if Command::new(name).arg("--version").output().is_ok() {
+            return name.to_string();
+        }
+    }
+    panic!(
+        "glslangValidator not found: install glslang 16.6 or newer, or set GLSLANG_VALIDATOR to its path"
+    );
+}
+
 fn main() {
-    let compiler = Command::new("glslangValidator")
+    println!("cargo:rerun-if-env-changed=GLSLANG_VALIDATOR");
+    let glslang = validator();
+    let compiler = Command::new(&glslang)
         .arg("--version")
         .output()
         .expect("glslangValidator not found");
@@ -48,7 +66,7 @@ fn main() {
         let src = root.join(format!("{source}.comp"));
         println!("cargo:rerun-if-changed={}", src.display());
         let dst = out.join(format!("{n}.spv"));
-        let o = Command::new("glslangValidator")
+        let o = Command::new(&glslang)
             .args(["--target-env", "vulkan1.3", "-V"])
             .arg(format!("-I{}", root.join("inc").display()))
             .args(n.starts_with("sweep_").then_some("-DKV_SWEEP"))

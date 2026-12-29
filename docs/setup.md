@@ -7,9 +7,9 @@
 | Item | Requirement |
 | --- | --- |
 | GPU | Radeon RX 7900 XTX (24 GB). About 21.7 GiB of VRAM must be free at 131072 context, so the desktop on the same card may hold at most roughly 2.4 GiB |
-| OS / driver | Linux with Mesa RADV. Developed on Arch Linux, kernel 7.3, Mesa 26.3.1. The driver must offer `VK_KHR_cooperative_matrix` |
+| OS / driver | Linux with Mesa RADV. Developed on Arch Linux, kernel 7.3, Mesa 26.3.1. The driver must offer `VK_KHR_cooperative_matrix`. Windows 11 with the AMD proprietary driver runs the server only (no CLI, TUI or agent), see [Windows](#windows) |
 | Host RAM | Developed with 62 GiB. The engine keeps an 11.5 GB lookup table in RAM, and the 20.5 GB weight file sits in the page cache |
-| Build tools | Rust 1.99.1 through `rustup` (pinned in `rust-toolchain.toml`), the Vulkan loader, and `glslangValidator` from glslang 16.6 or newer (package `glslang`). Ubuntu 24.04 ships 15.1, which fails on one kernel: take the release from <https://github.com/KhronosGroup/glslang/releases> |
+| Build tools | Rust 1.99.1 through `rustup` (pinned in `rust-toolchain.toml`), the Vulkan loader, and `glslangValidator` from glslang 16.6 or newer (package `glslang`). Ubuntu 24.04 ships 15.1, which fails on one kernel: take the release from <https://github.com/KhronosGroup/glslang/releases>. The build also accepts `glslang.exe` or the path in `GLSLANG_VALIDATOR` |
 | Model | Both shards of `Qwen4-35B-A3B-UD-IQ4_XS`, 32 GB together (see "Get the model") |
 
 The RX 7900 XTX is the main target. See the [second XTX hardware check](../research/2026-12-11-rdna3-review.md)
@@ -44,6 +44,49 @@ Compare both hashes with the table. The image projector is optional.
 For vision, download the optional [BF16 projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/mmproj-BF16.gguf?download=true).
 Save it as `models/Qwen4-35B-A3B-mmproj-BF16.gguf` and pass that path to `--mmproj`.
 
+## Windows
+
+`crimson-server.exe` runs natively on Windows 11 with the AMD proprietary Vulkan driver and an
+RX 7900 XTX; integrated AMD devices are not selected. The CLI, the TUI and the
+native agent are not ported.
+
+Build with the MSVC toolchain (`rustup` default host) and glslang 16.7 for Windows from the
+[glslang releases](https://github.com/KhronosGroup/glslang/releases). The Windows zip ships
+`glslang.exe`; put it on `PATH` as `glslangValidator.exe` or set `GLSLANG_VALIDATOR` to its path:
+
+```powershell
+$env:GLSLANG_VALIDATOR = "D:\tools\glslang\bin\glslang.exe"
+cargo build --release --locked -p server
+target\release\crimson-server.exe --list-devices
+```
+
+Then start the server with the model path. `--model`, `AMD_ENGINE_MODEL`, `%USERPROFILE%\Downloads`
+and `.\models\` work as on Linux:
+
+```powershell
+$env:AMD_ENGINE_MODEL = "D:\models\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+target\release\crimson-server.exe --port 8090 --preload --mmproj D:\models\Qwen4-35B-A3B-mmproj-BF16.gguf
+```
+
+Cooperative-matrix prefill is enabled on the Windows AMD driver; `AMD_ENGINE_NO_WMMA=1` gives
+the text-window fallback (text only, `--mmproj` is refused). The Q8 paired prefill kernels
+(`pf_attn_pair`, `pf_attn_independent`) are disabled by default there: they disagree with
+`attn_sparse` on that driver and prefill slower; `PF_ATTN_PAIR=1` forces them for tests.
+There is no `/sys` VRAM counter on Windows, so the budget checks use `VK_EXT_memory_budget`.
+`--disk-cache` is Linux only. If port 8090 is in a Windows excluded port range, pick another
+free port with `--port`.
+
+Two Windows differences are built in. The host n-gram table is pinned with `VirtualLock` after
+load (the process working-set minimum is raised first); without it the mapped pages are evicted
+and decode drops about 20 %. The solo XTX profile (12-column verifier, three drafts) stays off
+unless `CRIMSON_W12=1`; it is slower than the two-draft default on this driver.
+
+Vision fits only with more headroom: at `--ctx 131072` or `--ctx 65536` (F16 KV) the image
+request fails the budget (`heap Bar: need 0.250 GiB`). `--ctx 65536 --kv q8` loads all 847 MiB of
+the projector on the card.
+
+See [Windows 11 benchmarks](benchmarks.md#windows-11) for load, prefill and decode measurements.
+
 ## Model selection
 
 The server and CLI use `--model` first, then `AMD_ENGINE_MODEL`. Either can point to
@@ -52,7 +95,7 @@ the first shard or a directory. An explicit path limits the search to that locat
 With neither set, the engine looks in `./models/`, the build checkout's `models/` directory (source builds only),
 then `$XDG_DATA_HOME/amd-engine/`
 (usually `~/.local/share/amd-engine/`). In `~/Downloads/` it checks only the original
-filename listed above. To scan another folder, use `--model /path/to/folder`.
+filename listed above. On Windows `%USERPROFILE%` stands in for `~` when `HOME` is unset. To scan another folder, use `--model /path/to/folder`.
 
 The portable bundles from `tools/pack-xtx.sh` omit all build-checkout fallbacks.
 Use `AMD_ENGINE_WORKLOADS` or `./bench/workloads/` for named prompts. For
@@ -220,10 +263,10 @@ alongside a desktop session. A reset closes your compositor and everything in it
 | `cannot open …-00002-of-00002.gguf` | Check the second shard's filename, byte count and hash against the download table. Keep it beside the first shard. |
 | `not the Unsloth UD-IQ4_XS quantisation …` | another quant of the model; only UD-IQ4_XS runs |
 | `architecture …, expected qwen4exp` / `unsupported model: …` | another model |
-| `no RDNA3 Radeon card on the RADV driver … found …` | the card is not an RX 7000 on Mesa's RADV; the message lists what the Vulkan loader offers |
+| `no RDNA3 Radeon card the engine knows … found …` | the card is not an RX 7000 on Mesa's RADV or an RX 7900 XTX on the Windows AMD driver; the message lists what the Vulkan loader offers |
 | `… has no VK_KHR_cooperative_matrix …` | the Mesa version is too old for the card |
 | `cannot load: … need … GiB, only … GiB free` (HTTP 503 on the first request) | check which heap is short. For device memory, free VRAM or reduce context. For host memory, free RAM or reduce host expert layers |
-| `glslangValidator not found` (while building) | install the `glslang` package |
+| `glslangValidator not found` (while building) | install the `glslang` package, or set `GLSLANG_VALIDATOR` |
 | `shader compile failed: … extension not supported` (while building) | glslang is older than 16.6 |
 
 ## Checking another Qwen4 quant

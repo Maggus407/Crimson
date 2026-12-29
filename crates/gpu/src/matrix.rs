@@ -34,11 +34,6 @@ pub(super) fn check(
     if window_prefill() {
         return Ok(());
     }
-    if cfg!(windows) && driver == vk::DriverId::AMD_PROPRIETARY {
-        return Err(Error::Missing(
-            "unverified Windows cooperative path, set AMD_ENGINE_NO_WMMA=1 for text windows".into(),
-        ));
-    }
     let api = ash::khr::cooperative_matrix::Instance::new(entry, instance);
     let mut feature = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
     let mut stages = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();

@@ -23,6 +23,9 @@ pub(super) fn pin(w: Arc<model::Weights>) -> JoinHandle<bool> {
                 "engine: n-gram table locked in RAM after {:.1} s",
                 t.elapsed().as_secs_f64()
             ),
+            #[cfg(windows)]
+            Err(e) => eprintln!("engine: n-gram table not locked ({e})"),
+            #[cfg(not(windows))]
             Err(e) => eprintln!(
                 "engine: n-gram table not locked ({e}); raise LimitMEMLOCK for this service"
             ),
