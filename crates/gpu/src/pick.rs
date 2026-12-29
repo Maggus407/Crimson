@@ -10,6 +10,14 @@ use std::sync::OnceLock;
 /// ever run this code.
 const RDNA3_FAMILIES: [&str; 3] = ["(RADV NAVI31)", "(RADV NAVI32)", "(RADV NAVI33)"];
 
+/// The Windows AMD driver does not put the chip in the device name. The RX 7900 XTX is Navi31
+/// (PCI 0x744C, shared with the 7900 XT and GRE, which the name tells apart). Other cards on that
+/// driver stay unverified. Only Navi31 as the RX 7900 XTX has ever run this code.
+fn rdna3_chip(name: &str, device_id: u32) -> bool {
+    RDNA3_FAMILIES.iter().any(|f| name.contains(f))
+        || (device_id == 0x744c && name.contains("RX 7900 XTX"))
+}
+
 /// Extensions the engine cannot run without, and what each is for.
 pub(crate) const REQUIRED: [(&CStr, &str); 2] = [
     (c"VK_EXT_memory_budget", "the VRAM check before every load"),
@@ -52,7 +60,7 @@ impl std::fmt::Display for DeviceInfo {
         let note = if self.rdna3 {
             ""
         } else {
-            "  (not RDNA3 on RADV)"
+            "  (not a known RDNA3 card)"
         };
         let gib = crate::gib(self.vram);
         write!(f, "{}: {}, {gib:.1} GiB{note}", self.index, self.name)
@@ -79,8 +87,7 @@ unsafe fn list(instance: &ash::Instance) -> Result<Vec<(vk::PhysicalDevice, Devi
                     .map(|h| h.size)
                     .max()
                     .unwrap_or(0);
-                let rdna3 =
-                    pr.vendor_id == 0x1002 && RDNA3_FAMILIES.iter().any(|f| name.contains(f));
+                let rdna3 = pr.vendor_id == 0x1002 && rdna3_chip(&name, pr.device_id);
                 let info = DeviceInfo {
                     index,
                     name,
@@ -170,8 +177,8 @@ fn resolve(infos: &[DeviceInfo], selector: Option<&str>) -> Result<usize> {
             .map(|d| d.index)
             .ok_or_else(|| {
                 Error::NoDevice(format!(
-                    "no RDNA3 Radeon card on the RADV driver (RX 7900 / 7800 / 7700 / 7600 series): {}; \
-                     --device or AMD_ENGINE_DEVICE opens another one, unverified",
+                    "no RDNA3 Radeon card the engine knows (RX 7000 series on RADV, or the RX 7900 XTX \
+                     on the Windows AMD driver): {}; --device or AMD_ENGINE_DEVICE opens another one, unverified",
                     found(infos)
                 ))
             }),
@@ -217,7 +224,7 @@ pub(crate) unsafe fn choose(
     };
     if !infos[pick].rdna3 {
         eprintln!(
-            "crimson: opening {}: not an RDNA3 card on RADV, unverified",
+            "crimson: opening {}: not a known RDNA3 card, unverified",
             infos[pick].name
         );
     }
@@ -352,6 +359,29 @@ mod tests {
         assert!(resolve(&[], None).is_err());
         assert!(resolve(&all[1..2], None).is_err());
         assert!(found(&all).contains("1: llvmpipe"));
-        assert!(found(&all).contains("not RDNA3"));
+        assert!(found(&all).contains("not a known RDNA3"));
+    }
+
+    #[test]
+    fn windows_rdna3_identification() {
+        assert!(rdna3_chip("AMD Radeon RX 7900 XTX", 0x744c));
+        assert!(!rdna3_chip("AMD Radeon RX 7900 XT", 0x744c));
+        assert!(!rdna3_chip("AMD Radeon 780M Graphics", 0x15bf));
+        assert!(!rdna3_chip("AMD Radeon RX 7600", 0x7480));
+        let win = [
+            DeviceInfo {
+                index: 0,
+                name: "AMD Radeon 780M Graphics".into(),
+                vram: 26 << 30,
+                rdna3: false,
+            },
+            DeviceInfo {
+                index: 1,
+                name: "AMD Radeon RX 7900 XTX".into(),
+                vram: 24 << 30,
+                rdna3: true,
+            },
+        ];
+        assert_eq!(resolve(&win, None).unwrap(), 1);
     }
 }
