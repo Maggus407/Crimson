@@ -7,7 +7,7 @@
 | Item | Requirement |
 | --- | --- |
 | GPU | Radeon RX 7900 XTX (24 GB). About 21.7 GiB of VRAM must be free at 131072 context, so the desktop on the same card may hold at most roughly 2.4 GiB |
-| OS / driver | Linux with Mesa RADV. Developed on Arch Linux, kernel 7.3, Mesa 26.3.1. The driver must offer `VK_KHR_cooperative_matrix`. Windows 11 with the AMD proprietary driver runs the server, see [Windows](#windows) |
+| OS / driver | Linux with Mesa RADV. Developed on Arch Linux, kernel 7.3, Mesa 26.3.1. The driver must offer `VK_KHR_cooperative_matrix`. Windows 11 with the AMD proprietary driver runs the server only (no CLI, TUI or agent), see [Windows](#windows) |
 | Host RAM | Developed with 62 GiB. The engine keeps an 11.5 GB lookup table in RAM, and the 20.5 GB weight file sits in the page cache |
 | Build tools | Rust 1.99.1 through `rustup` (pinned in `rust-toolchain.toml`), the Vulkan loader, and `glslangValidator` from glslang 16.6 or newer (package `glslang`). Ubuntu 24.04 ships 15.1, which fails on one kernel: take the release from <https://github.com/KhronosGroup/glslang/releases>. The build also accepts `glslang.exe` or the path in `GLSLANG_VALIDATOR` |
 | Model | Both shards of `Qwen4-35B-A3B-UD-IQ4_XS`, 32 GB together (see "Get the model") |
@@ -47,7 +47,7 @@ Save it as `models/Qwen4-35B-A3B-mmproj-BF16.gguf` and pass that path to `--mmpr
 ## Windows
 
 `crimson-server.exe` runs natively on Windows 11 with the AMD proprietary Vulkan driver and an
-RX 7900 XTX; the 780M and other integrated AMD devices are not selected. The CLI, the TUI and the
+RX 7900 XTX; integrated AMD devices are not selected. The CLI, the TUI and the
 native agent are not ported.
 
 Build with the MSVC toolchain (`rustup` default host) and glslang 16.7 for Windows from the
@@ -70,28 +70,22 @@ target\release\crimson-server.exe --port 8090 --preload --mmproj D:\models\Qwen4
 
 Cooperative-matrix prefill is enabled on the Windows AMD driver; `AMD_ENGINE_NO_WMMA=1` gives
 the text-window fallback (text only, `--mmproj` is refused). The Q8 paired prefill kernels
-(`pf_attn_pair`, `pf_attn_independent`) are disabled there: they disagree with `attn_sparse` on
-that driver and prefill slower; `PF_ATTN_PAIR=1` forces them for tests. There is no `/sys` VRAM
-counter on Windows, so the budget checks use `VK_EXT_memory_budget`. `--disk-cache` is Linux only.
-
-Measured on Windows 11, AMD driver 26.12.1, RX 7900 XTX (eGPU, PCIe 4.0 x4), `--ctx 131072`,
-cooperative prefill: load 9 to 19 s, weights 19.2 GiB, about 750 MiB free in the device budget.
-The n-gram table locks into RAM 12 s after load. On the [README protocol](benchmarks.md#benchmark)
-(`copy,long,reason`, 5 cold seeds) decode was 280 / 251 / 253 tok/s against the Linux 128K table's
-285.3 / 323.5 / 301.4 tok/s, with prefill 3.3 to 6.1k tok/s. GPU clocks are not pinned on Windows:
-in the idle power state the same run loses 10 to 18 % (copy 237, reason 214); a short warm-up or
-the driver's high-performance clock setting restores it. `AMD_ENGINE_NO_WMMA=1` prefilled 1,307
-tokens at 306 tok/s (cooperative 1,590 tok/s).
+(`pf_attn_pair`, `pf_attn_independent`) are disabled by default there: they disagree with
+`attn_sparse` on that driver and prefill slower; `PF_ATTN_PAIR=1` forces them for tests.
+There is no `/sys` VRAM counter on Windows, so the budget checks use `VK_EXT_memory_budget`.
+`--disk-cache` is Linux only. If port 8090 is in a Windows excluded port range, pick another
+free port with `--port`.
 
 Two Windows differences are built in. The host n-gram table is pinned with `VirtualLock` after
-load; without it the mapped table pages were evicted and every new token cost 0.7 to 2.7 ms of
-disk faults per round. The solo XTX profile (12-column verifier, three drafts) stays off unless
-`CRIMSON_W12=1`; with the table pinned it measured 278 / 252 / 246 tok/s against the two-draft
-default's 284 / 252 / 253 on copy, long and reason.
+load (the process working-set minimum is raised first); without it the mapped pages are evicted
+and decode drops about 20 %. The solo XTX profile (12-column verifier, three drafts) stays off
+unless `CRIMSON_W12=1`; it is slower than the two-draft default on this driver.
 
 Vision fits only with more headroom: at `--ctx 131072` or `--ctx 65536` (F16 KV) the image
 request fails the budget (`heap Bar: need 0.250 GiB`). `--ctx 65536 --kv q8` loads all 847 MiB of
-the projector on the card, and a 256×256 image encoded in 271 ms.
+the projector on the card.
+
+See [Windows 11 benchmarks](benchmarks.md#windows-11) for load, prefill and decode measurements.
 
 ## Model selection
 

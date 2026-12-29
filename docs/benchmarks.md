@@ -1,6 +1,6 @@
 # Benchmarks and tests
 
-[Performance overview](../README.md#performance) · [Current profiles](#decode-speed-and-prompt-length) · [Long inputs](#xtx-prefill-and-long-context) · [Vision](#vision) · [Subagents](#subagents) · [Run the benchmark](#benchmark) · [Tests](#tests) · [Retrieval](#long-context-retrieval) · [Earlier measurements](#earlier-measurements)
+[Performance overview](../README.md#performance) · [Current profiles](#decode-speed-and-prompt-length) · [Windows 11](#windows-11) · [Long inputs](#xtx-prefill-and-long-context) · [Vision](#vision) · [Subagents](#subagents) · [Run the benchmark](#benchmark) · [Tests](#tests) · [Retrieval](#long-context-retrieval) · [Earlier measurements](#earlier-measurements)
 
 ## Decode speed and prompt length
 
@@ -63,6 +63,37 @@ for a separate measurement of repeated prompts.
 
 Server time to first token and client time to first visible text both
 exclude model loading. They can differ when a request includes reasoning.
+
+## Windows 11
+
+The native Windows 11 server uses the AMD proprietary Vulkan driver with
+cooperative-matrix prefill instead of Mesa RADV. On one RX 7900 XTX (eGPU,
+PCIe 4.0 x4), driver 26.12.1, `--ctx 131072`, the README protocol
+(`copy,long,reason`, five cold seeds) measured decode 280 / 251 / 253 tok/s
+against the Linux 128K row's 285.3 / 323.5 / 301.4 tok/s, with prefill 3.3 to
+6.1k tok/s. Load took 9 to 19 s: weights 19.2 GiB, about 750 MiB free in the
+device budget, and the n-gram table locked into RAM 12 s after load.
+
+GPU clocks are not pinned on Windows: in the idle power state the same run
+loses 10 to 18 % (copy 237, reason 214 tok/s); a short warm-up or the driver's
+high-performance clock setting restores it. `AMD_ENGINE_NO_WMMA=1` prefilled
+1,307 tokens at 306 tok/s against 1,590 tok/s cooperative.
+
+The solo XTX profile (12-column verifier, three drafts) measured
+278 / 252 / 246 tok/s against the two-draft default's 284 / 252 / 253 on copy,
+long and reason.
+
+On the 256K route (`--ctx 262144 --kv q8 --kv-hot 61440`, adaptive MTP) the
+same protocol measured decode 261 / 282 / 254 tok/s and prefill
+5.3k / 5.9k / 3.6k tok/s for copy, long and reason. Decode follows draft
+acceptance (70 % / 82 % / 66 % here); the tiered ring changes attention
+numerics enough that temperature-1 answers can differ from the 128K route.
+
+The Q8 paired prefill kernels are disabled by default on Windows (see
+[Windows](setup.md#windows)). With them forced (`PF_ATTN_PAIR=1`) a 2,624-token
+Q8 prefill against the step path measured KL mean 1.56e-1, worst 1.77, top-1
+115/128 and 636 tok/s; the default path measured 5.23e-3, 9.53e-2, 127/128 and
+2,336 tok/s.
 
 ## Long-context expert placement
 
