@@ -69,8 +69,10 @@ target\release\crimson-server.exe --port 8090 --preload --mmproj D:\models\Qwen4
 ```
 
 Cooperative-matrix prefill is enabled on the Windows AMD driver; `AMD_ENGINE_NO_WMMA=1` gives
-the text-window fallback (text only, `--mmproj` is refused). There is no `/sys` VRAM counter on
-Windows, so the budget checks use `VK_EXT_memory_budget`. `--disk-cache` is Linux only.
+the text-window fallback (text only, `--mmproj` is refused). The Q8 paired prefill kernels
+(`pf_attn_pair`, `pf_attn_independent`) are disabled there: they disagree with `attn_sparse` on
+that driver and prefill slower; `PF_ATTN_PAIR=1` forces them for tests. There is no `/sys` VRAM
+counter on Windows, so the budget checks use `VK_EXT_memory_budget`. `--disk-cache` is Linux only.
 
 Measured on Windows 11, AMD driver 26.12.1, RX 7900 XTX (eGPU, PCIe 4.0 x4), `--ctx 131072`,
 cooperative prefill: load 9 to 19 s, weights 19.2 GiB, about 750 MiB free in the device budget.
