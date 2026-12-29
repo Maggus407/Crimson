@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Two small workgroups per plane. Keep several independent host reads
+// pending per lane and leave the other CUs to the independent GDN layers.
+// No floating point conversion, including for the last partial stripe.
+layout(local_size_x = 64) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Source { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer Target { uvec4 v[]; };
+layout(push_constant, scalar) uniform History {
+    Source src_k;
+    Target dst_k;
+    Source src_v;
+    Target dst_v;
+    uint items;
+    uint pad;
+} p;
+
+void main() {
+    Source src = gl_WorkGroupID.y == 0u ? p.src_k : p.src_v;
+    Target dst = gl_WorkGroupID.y == 0u ? p.dst_k : p.dst_v;
+    const uint N = 8u;
+    const uint W = gl_WorkGroupSize.x;
+    uint i = gl_WorkGroupID.x * W * N + gl_LocalInvocationIndex;
+    uvec4 data[N];
+    for (; i + (N - 1u) * W < p.items; i += gl_NumWorkGroups.x * W * N) {
+        [[unroll]] for (uint j = 0u; j < N; j++) data[j] = src.v[i + j * W];
+        [[unroll]] for (uint j = 0u; j < N; j++) dst.v[i + j * W] = data[j];
+    }
+    [[unroll]] for (uint j = 0u; j < N; j++) {
+        uint at = i + j * W;
+        if (at < p.items) dst.v[at] = src.v[at];
+    }
+}

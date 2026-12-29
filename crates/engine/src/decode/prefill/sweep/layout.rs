@@ -26,8 +26,9 @@ pub(super) fn options(
         (Some("pinned"), Some("440")) => Ok(Some((true, 440, false))),
         (Some("bounded"), Some("256")) => Ok(Some((true, 256, true))),
         (Some("bounded"), Some("280")) => Ok(Some((true, 280, true))),
+        (Some("bounded"), Some("512")) => Ok(Some((true, 512, true))),
         (Some("bounded"), _) => Err(gpu::Error::Missing(
-            "PF_KV_SWEEP=bounded requires PF_KV_SWEEP_PAGES=256 or 280".into(),
+            "PF_KV_SWEEP=bounded requires PF_KV_SWEEP_PAGES=256, 280 or 512".into(),
         )),
         (_, None) => Ok(None),
         _ => Err(gpu::Error::Missing(
@@ -50,6 +51,9 @@ pub(in crate::decode::prefill) struct Layout {
     pub(in crate::decode::prefill) pages: u32,
     pub(in crate::decode::prefill) plane: u64,
     pub(super) rings: u64,
+    // Address stride of the smaller decode views. The sweep can use
+    // all bytes up to rings while its indexers are at the end.
+    pub(super) decode_ring: u64,
     pub(super) index: u64,
     pub(super) bytes: u64,
     pub(in crate::decode::prefill) bounded: bool,
@@ -69,6 +73,10 @@ impl Layout {
         if pages == 0
             || !matches!(ctx, 524288 | 786432 | 1048576)
             || (!bounded && ctx != 524288)
+            // Opt-in full sweep. Ten 105472-position rings leave 6144
+            // unused cells before the first indexer. Keep all other layouts.
+            || (pages == 512
+                && !(bounded && hot == 105472 && matches!(ctx, 786432 | 1048576)))
             || hot == 0
             || hot >= ctx
         {
@@ -85,6 +93,7 @@ impl Layout {
             pages,
             plane,
             rings,
+            decode_ring: ring,
             index,
             bytes,
             bounded,
@@ -128,8 +137,13 @@ impl Layout {
     }
 
     pub(super) fn moves(self) -> impl Iterator<Item = (u64, u64)> {
-        let ring = self.rings / u64::from(LAYERS);
-        (0..u64::from(LAYERS - 1)).map(move |i| {
+        let ring = self.decode_ring;
+        let count = if ring * u64::from(LAYERS) == self.rings {
+            LAYERS - 1
+        } else {
+            LAYERS
+        };
+        (0..u64::from(count)).map(move |i| {
             let src = self.rings + i * self.index;
             let dst = i * (ring + self.index) + ring;
             // Each destination ends before this and all later sources.

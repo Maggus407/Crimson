@@ -110,17 +110,7 @@ impl AttnKernels {
         } else {
             ("attn_sparse", kernels::ATTN_SPARSE)
         };
-        let (topk, combine) = if xp {
-            (
-                gpu.kernel("xp_attn_topk", kernels::XP_ATTN_TOPK, 32, &[])?,
-                gpu.kernel("xp_attn_combine", kernels::XP_ATTN_COMBINE, 32, &[])?,
-            )
-        } else {
-            (
-                gpu.kernel("attn_topk", kernels::ATTN_TOPK, 32, &[])?,
-                gpu.kernel("attn_combine", kernels::ATTN_COMBINE, 32, &[])?,
-            )
-        };
+        let (topk, combine, topk_sliced) = Self::selection_kernels(gpu, xp, xp_sparse)?;
         Ok(AttnKernels {
             #[cfg(feature = "kernel-tuning")]
             trials: Default::default(),
@@ -151,10 +141,7 @@ impl AttnKernels {
             },
             topk,
             topk_wide: gpu.kernel("attn_topk_wide", kernels::ATTN_TOPK_WIDE, 32, &[])?,
-            topk_sliced: [
-                gpu.kernel("attn_topk_wide1", kernels::ATTN_TOPK_WIDE1, 32, &[])?,
-                gpu.kernel("attn_topk_wide2", kernels::ATTN_TOPK_WIDE2, 32, &[])?,
-            ],
+            topk_sliced,
             sparse: [
                 gpu.kernel(sname, sspv, 32, &[0, 0, 0, sparse_ahead()])?,
                 gpu.kernel(sname, sspv, 32, &[1, 0, 0, sparse_ahead()])?,

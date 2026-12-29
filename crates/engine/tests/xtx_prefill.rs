@@ -1,5 +1,7 @@
 //! GPU parity checks for the optional XTX prefill. No model weights required.
 //! Compare the whole recurrent state, output and padded rows, including the 1M tail.
+#[path = "xtx_prefill/reference.rs"]
+mod reference;
 mod scan {
     use gpu::{Args, Gpu, Heap, Staging, kernels};
 
@@ -94,6 +96,9 @@ mod scan {
                 &[256, 2, 3, 0],
             )
             .unwrap();
+        let blocked = g
+            .kernel("pf_xtx_gdn_block", kernels::PF_XTX_GDN_BLOCK, 32, &[])
+            .unwrap();
         let read = |b: &gpu::Buffer, n: u64| {
             let mut v = vec![0u8; n as usize];
             g.download(b, 0, &mut v).unwrap();
@@ -112,7 +117,7 @@ mod scan {
                 eps: 1e-6,
                 stride: 12288,
             };
-            let cmd = |optimized: bool| {
+            let cmd = |optimized: bool, kernel: &gpu::Kernel, x: u32| {
                 let mut r = g.record(false).unwrap();
                 if !optimized {
                     r.dispatch(&base, [64, n_all, 1], &conv_args);
@@ -130,8 +135,8 @@ mod scan {
                 }
                 r.barrier();
                 r.dispatch(
-                    if optimized { &folded } else { &scan },
-                    [4, 32, 1],
+                    kernel,
+                    [x, 32, 1],
                     &Scan {
                         state: state.addr,
                         qkv: conv.addr,
@@ -150,6 +155,8 @@ mod scan {
             };
             let run = |cmd: &gpu::Commands| {
                 g.once(|r| {
+                    r.fill(&out, 0, out.size, 0xccdd_eeff);
+                    r.fill(&conv, 0, conv.size, 0xccdd_eeff);
                     r.copy(&src, 0, &state, 0, src.size);
                     r.copy(&gates, 0, &ba, 0, gates.size);
                     r.barrier();
@@ -157,26 +164,31 @@ mod scan {
                 .unwrap();
                 g.run(cmd).unwrap();
             };
-            run(&cmd(false));
+            run(&cmd(false, &scan, 4));
             let cbytes = n_all as u64 * 8192 * 4;
             let refs = [
                 read(&conv, cbytes),
                 read(&out, cbytes / 2),
                 read(&state, state.size),
             ];
-            run(&cmd(true));
-            for (ix, b) in [&conv, &out, &state].into_iter().enumerate() {
-                let expected = &refs[ix];
-                if let Some(i) = read(b, expected.len() as u64)
-                    .iter()
-                    .zip(expected)
-                    .position(|(a, b)| a != b)
-                {
-                    panic!("GDN mismatch n={n} plane={ix} byte={i}");
+            for (kernel, x) in [(&folded, 4), (&blocked, 8)] {
+                run(&cmd(true, kernel, x));
+                if x == 8 && matches!(n, 1 | 15 | 16 | 17 | 127 | 575 | 2047 | 2048 | 2049) {
+                    super::reference::check(n, &refs, &read(&ba, n as u64 * 64 * 4), fixture);
+                }
+                for (ix, b) in [&conv, &out, &state].into_iter().enumerate() {
+                    let expected = &refs[ix];
+                    if let Some(i) = read(b, expected.len() as u64)
+                        .iter()
+                        .zip(expected)
+                        .position(|(a, b)| a != b)
+                    {
+                        panic!("GDN mismatch x={x} n={n} plane={ix} byte={i}");
+                    }
                 }
             }
         }
-        for k in [base, scan, prepared, folded] {
+        for k in [base, scan, prepared, folded, blocked] {
             g.destroy_kernel(k);
         }
         for b in [src, proj, win, w, gates, dt, a, state, ba, conv, out] {

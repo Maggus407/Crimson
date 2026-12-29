@@ -1,15 +1,10 @@
-//! Chunked prefill (TODO 7.1–7.4): run a batch of prompt tokens through the trunk layer by layer.
+//! Chunked prefill runs the trunk layer by layer. Dense projections use F16 GEMMs,
+//! so prefill and token-by-token decode can differ slightly (see the prefill tests).
+//! Verify-window kernels process tokens in parallel. GDN, convolution and PLE history
+//! advance in order, committing every position.
 //!
-//! Dense projections run as f16 GEMMs ([`crate::gemm`]) — a different number format from the decode step,
-//! so the result is close to, not equal to, token-by-token decoding (gate: `--test prefill`). Everything
-//! else keeps the step's formulas in f32: the per-token kernels of the verify window run with grid y =
-//! token, and the sequential parts (GDN delta rule, conv windows, PLE history) run over the chunk in order
-//! and advance the state directly (a chunk is always part of the sequence; there is nothing to reject).
-//!
-//! Per-token buffers are token-major f32, as in the verify window; inputs of a GEMM also exist as f16 tiles.
-//! Routed expert GEMMs group the tokens by expert and dequantize weights in shared memory.
-//!
-//! Per-chunk recordings size indexer grids for the current position.
+//! Buffers are token-major. Expert GEMMs group tokens by expert and dequantize in
+//! shared memory. Each recording sizes its indexer grids for the current position.
 
 use super::*;
 use crate::attn::{CHUNK, N_CHUNKS, PrepArgs, ScoreArgs, SparseArgs, TOP_BLOCKS};
@@ -29,6 +24,7 @@ macro_rules! args {
 mod batch;
 mod borrow;
 mod chunk;
+pub(super) mod commands;
 mod format;
 pub use format::*;
 mod layout;
@@ -252,6 +248,8 @@ args!(SubsumArgs {
 /// Scratch addresses. The sublayer families share one region (only one of them is alive at a time).
 #[derive(Clone, Copy)]
 struct Addrs {
+    // Offset of a persistent directory, beyond all prefill scratch.
+    directory: Option<u64>,
     res: u64,
     xn16: u64,
     scale: u64,

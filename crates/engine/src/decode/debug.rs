@@ -147,7 +147,7 @@ impl<'g> Decoder<'g> {
     pub fn set_mtp_full_cell(&mut self, full: bool) {
         if self.mtp_full_cell != full {
             self.mtp_full_cell = full;
-            self.cmd_draft.clear();
+            self.invalidate_drafts();
             self.seats_stale();
         }
     }
@@ -161,7 +161,8 @@ impl<'g> Decoder<'g> {
     /// (after something of that sequence changed: its kernel forms, its host blocks).
     pub(super) fn rerecord_all(&mut self) -> Result<()> {
         self.cmd_mtp = None;
-        self.cmd_win = [None, None, None, None];
+        let windows = std::mem::take(&mut self.cmd_win);
+        self.retire_windows(windows);
         self.cmd_winq = [None, None, None, None];
         if let Some(wide) = &mut self.wide {
             wide.invalidate();
@@ -175,7 +176,7 @@ impl<'g> Decoder<'g> {
         }
         self.pair_idle.clear();
         self.elog_clear_cmds();
-        self.cmd_draft.clear();
+        self.invalidate_drafts();
         self.rerecord()
     }
 

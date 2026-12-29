@@ -59,3 +59,18 @@ pub(super) fn reserves(
         opt.reserve,
     ])
 }
+
+pub(super) fn validation_mode() -> bool {
+    cfg!(all(target_os = "linux", feature = "disk-validation"))
+        && std::env::var_os("CRIMSON_VALIDATION_DIR").is_some()
+}
+
+pub(super) fn validation_cap(cap: Option<u64>, phase: &str) -> Result<Option<u64>, Failure> {
+    #[cfg(all(target_os = "linux", feature = "disk-validation"))]
+    if validation_mode() {
+        return super::super::run::validation::budget(cap, phase)
+            .map_err(|_| Failure::Unavailable("invalid validation pressure".into()));
+    }
+    let _ = phase;
+    Ok(cap)
+}

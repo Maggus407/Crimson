@@ -19,6 +19,7 @@ impl<'g> Decoder<'g> {
         nr: u32,
         pos0: u32,
         ia: usize,
+        history_loaded: bool,
     ) -> bool {
         r.section("dc3_layer");
         let a = &pf.a;
@@ -114,7 +115,9 @@ impl<'g> Decoder<'g> {
             mpos: self.k.attn.mpos,
         };
         if let Some(l) = local {
-            self.sweep_copy(r, ia, pos0, true);
+            if !history_loaded {
+                self.sweep_copy(r, ia, pos0, true);
+            }
             r.phase("attn_prep");
             args!(MappedPrep {
                 base: PrepArgs,

@@ -38,6 +38,11 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Compile optional kernels and wait modes
         run: cargo check --workspace --all-targets --locked --features engine/xtx-sparse,gpu/blocking-wait,engine/causal-prefill,engine/independent-prefill,engine/kernel-tuning
+      - name: Check opt-in XTX build, profiles and release features
+        run: |
+          cargo check --workspace --all-targets --locked --features engine/kv-overlap
+          python3 -B -m unittest discover -s tools/c102
+          python3 -B tools/harness/test_h00_release_features.py
       - name: Test RDNA3 matrix tooling
         run: python3 -B tools/rdna3/test_matrix.py
       - name: Test quality comparisons and tuning tools

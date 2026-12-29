@@ -1,6 +1,4 @@
-#[cfg(doc)]
-use super::Gpu;
-/// Host-side time of every [`Gpu::run`] (and so of [`Gpu::once`]) since the device was opened
+/// Host-side time of every [`crate::Gpu::run`] (and so of [`crate::Gpu::once`]) since the device was opened
 /// (TODO B4). Cumulative: callers take the difference of two readings.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct HostClock {

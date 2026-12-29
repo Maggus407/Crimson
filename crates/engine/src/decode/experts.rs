@@ -21,6 +21,11 @@ pub(super) struct ExpertLog<'g> {
     /// Window commands with the copies, for 1..=4 columns, recorded on first use.
     cmd: [Option<(Commands<'g>, u64)>; MAX_COLS],
     last: Option<ExpertIds>,
+    // Only the private placement sampler may use the end of its fixed
+    // directory. The regular telemetry path keeps the original copies.
+    packed: Option<u64>,
+    windows: u64,
+    bytes: u64,
 }
 
 /// The routed experts of one sampled window.
@@ -61,8 +66,18 @@ impl<'g> Decoder<'g> {
     pub fn set_expert_log(&mut self, every: u32) -> Result<()> {
         if every == 0 {
             if let Some(l) = self.elog.take() {
-                drop(l.cmd);
-                self.gpu.free(l.buf);
+                if l.packed.is_some() {
+                    eprintln!(
+                        "engine: packed expert routes windows={} bytes={}",
+                        l.windows, l.bytes
+                    );
+                }
+                self.retire_windows(l.cmd);
+                if self.recycling() && self.elog_spare.is_none() {
+                    self.elog_spare = Some(l.buf);
+                } else {
+                    self.gpu.free(l.buf);
+                }
             }
             return Ok(());
         }
@@ -73,11 +88,23 @@ impl<'g> Decoder<'g> {
             }
             None => {
                 self.elog = Some(ExpertLog {
-                    buf: self.gpu.buffer(Heap::Host, LOG_BYTES)?,
+                    buf: if self.recycling() && self.elog_spare.is_some() {
+                        // Keep the live checks even though no heap grows. On
+                        // failure the spare stays owned by the decoder.
+                        #[cfg(feature = "kv-sweep")]
+                        self.gpu.sweep_budget(0, false)?;
+                        self.gpu.check_budget(Heap::Host, LOG_BYTES, 0)?;
+                        self.elog_spare.take().unwrap()
+                    } else {
+                        self.gpu.buffer(Heap::Host, LOG_BYTES)?
+                    },
                     every,
                     n: 0,
                     cmd: [None, None, None, None],
                     last: None,
+                    packed: None,
+                    windows: 0,
+                    bytes: 0,
                 })
             }
         }
@@ -89,9 +116,10 @@ impl<'g> Decoder<'g> {
         self.elog.as_mut().and_then(|l| l.last.take())
     }
 
-    /// Host bytes of the expert log (0 when off).
+    /// Host bytes of active and spare expert log storage.
     pub(super) fn elog_bytes(&self) -> u64 {
         self.elog.as_ref().map_or(0, |l| l.buf.size)
+            + self.elog_spare.as_ref().map_or(0, |b| b.size)
     }
 
     /// Bytes of one routed expert (gate + up + down) per layer: what a window reads per distinct
@@ -130,8 +158,52 @@ impl<'g> Decoder<'g> {
         Ok(())
     }
 
-    /// After a logging window ran: reads the ids into [`ExpertLog::last`].
+    pub(super) fn pack_private_routes(&mut self, host: usize) {
+        if std::env::var("CRIMSON_EK_BATCH_LOG").as_deref() != Ok("1") {
+            return;
+        }
+        let Some(pf) = self.pf.as_ref() else { return };
+        let Some(at) = pf
+            .expert_directory()
+            .and_then(|d| packed_at(d, pf.buf.size, host))
+        else {
+            return;
+        };
+        let l = self.elog.as_mut().expect("private routes");
+        assert!(l.cmd.iter().all(Option::is_none));
+        l.packed = Some(at);
+    }
+
+    /// The window recorder writes a compact array of [layer][column][8].
+    /// The ordinary router and all its consumers get the SAME per-layer
+    /// address. No workgroup reuses a previous layer's eight IDs.
+    pub(super) fn route_batch(&self, cols: u32) -> Option<(&Buffer, u64, u64)> {
+        let at = self.elog.as_ref()?.packed?;
+        let buf = &self.pf.as_ref().expect("expert directory").buf;
+        assert!((1..=MAX_COLS as u32).contains(&cols));
+        Some((buf, at, u64::from(cols) * 32))
+    }
+
+    pub(super) fn elog_read_window(&mut self, cols: usize) {
+        let l = self.elog.as_mut().unwrap();
+        let stride = if l.packed.is_some() {
+            l.windows += 1;
+            l.bytes += (N_LAYER * cols * 32) as u64;
+            cols
+        } else {
+            MAX_COLS
+        };
+        self.elog_read_stride(cols, stride);
+    }
+
+    /// Single steps retain the original one-copy-per-layer recordings.
     pub(super) fn elog_read(&mut self, cols: usize) {
+        self.elog_read_stride(cols, MAX_COLS);
+    }
+
+    /// After a logging window ran: reads the ids into [`ExpertLog::last`].
+    fn elog_read_stride(&mut self, cols: usize, stride: usize) {
+        assert!((1..=stride).contains(&cols) && stride <= MAX_COLS);
         let l = self.elog.as_mut().unwrap();
         let p = l.buf.mapped().expect("host-mapped log");
         let mut ids = Vec::with_capacity(N_LAYER * cols * 8);
@@ -139,7 +211,7 @@ impl<'g> Decoder<'g> {
             // SAFETY: the run waited for completion and ended with a host barrier; the buffer is
             // host-coherent and LOG_BYTES long.
             let s = unsafe {
-                std::slice::from_raw_parts(p.add(il * MAX_COLS * 8 * 4) as *const u32, cols * 8)
+                std::slice::from_raw_parts(p.add(il * stride * 8 * 4) as *const u32, cols * 8)
             };
             // the router picks 8 distinct experts per column: anything else means the copy read the
             // wrong bytes
@@ -164,12 +236,57 @@ impl<'g> Decoder<'g> {
     /// Drops the logging commands (re-recorded on next use).
     pub(super) fn elog_clear_cmds(&mut self) {
         if let Some(l) = self.elog.as_mut() {
-            l.cmd = [None, None, None, None];
+            let windows = std::mem::take(&mut l.cmd);
+            self.retire_windows(windows);
         }
     }
 
     pub(super) fn elog_destroy(&mut self) {
         let _ = self.set_expert_log(0);
+        if let Some(buf) = self.elog_spare.take() {
+            self.gpu.free(buf);
+        }
+    }
+}
+
+// Even for nine host layers the 55,296-byte address array ends before
+// the last 5,120 bytes of the fenced 64 KiB directory. No bytes in this
+// range are ever touched by the live table, promotion or relocations.
+fn packed_at(dir: u64, size: u64, host: usize) -> Option<u64> {
+    let end = dir.checked_add(super::replica::DIRECTORY_BYTES)?;
+    let start = end.checked_sub(LOG_BYTES)?;
+    let addresses = (host as u64).checked_mul(3 * 256 * 8)?;
+    (end == size
+        && (4..=9).contains(&host)
+        && dir.checked_add(addresses)? <= start
+        && start.is_multiple_of(16))
+    .then_some(start)
+}
+
+#[cfg(test)]
+mod placement_test {
+    use super::*;
+    #[test]
+    fn address_log_and_all_routed_windows_are_disjoint() {
+        let dir = 804416512;
+        for host in 4..=9 {
+            let end = dir + 65536;
+            let at = packed_at(dir, end, host).unwrap();
+            assert!(at >= dir + host as u64 * 3 * 256 * 8);
+            for cols in 1..=MAX_COLS {
+                let stride = cols * 32;
+                assert!(at + (stride * N_LAYER) as u64 <= end);
+                assert!(stride.is_multiple_of(16));
+            }
+        }
+        for (off, size, h) in [
+            (dir, dir + 65536, 10),
+            (dir, dir + 65535, 4),
+            (dir + 1, dir + 1 + 65536, 6),
+            (u64::MAX, u64::MAX, 6),
+        ] {
+            assert!(packed_at(off, size, h).is_none());
+        }
     }
 }
 

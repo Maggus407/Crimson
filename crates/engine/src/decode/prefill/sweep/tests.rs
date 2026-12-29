@@ -205,3 +205,47 @@ fn sweep_profile_requires_one_text_slot() {
         !cfg!(feature = "causal-prefill")
     );
 }
+
+#[test]
+fn full_sweep_has_a_bounded_mirror_and_never_uses_indexer_bytes() {
+    assert_eq!(
+        layout::options(Some("bounded"), Some("512")).unwrap(),
+        Some((true, 512, true))
+    );
+    assert!(layout::options(Some("pinned"), Some("512")).is_err());
+    assert!(Layout::for_mode(1048576, 104448, 512, true).is_err());
+    assert!(Layout::for_mode(524288, 105472, 512, true).is_err());
+    for ctx in [786432, 1048576] {
+        let layout = Layout::for_mode(ctx, 105472, 512, true).unwrap();
+        assert_eq!(layout.rings - 2 * layout.plane, 6144 * 2 * CELL);
+        assert!(layout.bytes <= gpu::ARENA_MAX);
+        assert_eq!(layout.moves().count(), 9);
+        let mut previous = 0;
+        for start in (0..ctx).step_by(STEP as usize) {
+            let end = (start + STEP).min(ctx);
+            let w = Window::plan(start, end, previous, true, 512).unwrap();
+            assert!(start.min(w.pin) <= previous);
+            for i in 0..LAYERS {
+                for page in (0..end).step_by(PAGE as usize) {
+                    let first = w.physical(page, i);
+                    let last = w.physical(page + PAGE - 1, i);
+                    assert_eq!(last - first + 1, PAGE);
+                    assert!((u64::from(last) + 1) * CELL <= layout.plane);
+                    if page < w.pin {
+                        assert_eq!(first, page * LAYERS + i * PAGE);
+                        assert!(last < w.pin * LAYERS);
+                    } else {
+                        assert!(first >= w.pin * LAYERS);
+                    }
+                }
+            }
+            previous = w.pin;
+        }
+    }
+    for end in [655359, 999999, 1048575, 1048576] {
+        let at = (end - 1) / STEP * STEP;
+        let w = Window::plan(at, end, at, true, 512).unwrap();
+        assert!(w.physical(end - 1, 9) < 512 * PAGE);
+    }
+    assert!(Window::plan(1048576, 1048577, 0, true, 512).is_none());
+}

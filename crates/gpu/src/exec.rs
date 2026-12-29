@@ -1,8 +1,26 @@
 //! Kernel creation, recording, running and host transfers on [`Gpu`].
 
 use super::*;
-#[cfg(feature = "queue-probe")]
+#[cfg(any(feature = "queue-probe", feature = "kv-overlap"))]
 mod probe;
+
+mod scratch;
+pub(super) use scratch::ScratchCommand;
+
+impl<'g> Commands<'g> {
+    /// Start a fresh untimed recording in this completed command buffer.
+    /// Ownership prevents replay of the discarded recording.
+    pub fn rerecord(mut self) -> Result<Recorder<'g>> {
+        if cfg!(feature = "transfer-profile") {
+            self.gpu.timestamp_mask()?;
+        }
+        let rec = self.gpu.begin_record(self.cb, false)?;
+        // Drop ignores the detached handle but still releases the
+        // old labels, trace and marks. On error it also frees the buffer.
+        self.cb = vk::CommandBuffer::null();
+        Ok(rec)
+    }
+}
 
 impl Gpu {
     /// Creates a compute pipeline. `subgroup` is 32 or 64 (wave size, required and full);
@@ -68,8 +86,6 @@ impl Gpu {
 
     // -- commands -----------------------------------------------------------------------------
 
-    /// Starts recording a command buffer. With `timed`, a timestamp is written at the start and
-    /// after every dispatch / copy (at most 8191 per recording).
     /// Like [`Gpu::record`] with timestamps only at the start and the end: the GPU time of the whole
     /// recording without the serialising effect of a timestamp after every dispatch.
     pub fn record_span(&self) -> Result<Recorder<'_>> {
@@ -95,6 +111,8 @@ impl Gpu {
         Ok(r)
     }
 
+    /// Starts recording a command buffer. With `timed`, a timestamp is written at the start and
+    /// after every dispatch / copy (at most 8191 per recording).
     pub fn record(&self, timed: bool) -> Result<Recorder<'_>> {
         if timed || cfg!(feature = "transfer-profile") {
             self.timestamp_mask()?;
@@ -108,6 +126,26 @@ impl Gpu {
                         .command_buffer_count(1),
                 )
                 .ctx("vkAllocateCommandBuffers")?[0];
+            self.begin_owned(cb, timed)
+        }
+    }
+
+    /// Take ownership of a fresh or fenced allocation. A failed reset must
+    /// not leak the buffer or return it to the idle slot.
+    fn begin_owned(&self, cb: vk::CommandBuffer, timed: bool) -> Result<Recorder<'_>> {
+        let result = self.begin_record(cb, timed);
+        if result.is_err() {
+            // SAFETY: cb came from this command pool and cannot be pending.
+            unsafe { self.device.free_command_buffers(self.cmd_pool, &[cb]) };
+        }
+        result
+    }
+
+    fn begin_record(&self, cb: vk::CommandBuffer, timed: bool) -> Result<Recorder<'_>> {
+        // SAFETY: cb belongs to this RESET_COMMAND_BUFFER pool. A fresh
+        // allocation or a consumed, fenced recording cannot be pending.
+        // Begin implicitly resets a previously executable command buffer.
+        unsafe {
             self.device
                 .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())
                 .ctx("vkBeginCommandBuffer")?;
@@ -239,15 +277,6 @@ impl Gpu {
     /// Host time of all runs so far (see [`HostClock`]).
     pub fn clock(&self) -> HostClock {
         self.clock.get()
-    }
-
-    /// Records, runs and frees a one-off command buffer.
-    pub fn once(&self, f: impl FnOnce(&mut Recorder<'_>)) -> Result<()> {
-        let mut r = self.record(false)?;
-        f(&mut r);
-        let c = r.finish()?;
-        self.run(&c)?;
-        Ok(())
     }
 
     /// Copies `data` into `dst` at `offset` through host staging (any heap, ≤ 4 GiB per call).

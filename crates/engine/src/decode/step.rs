@@ -42,16 +42,25 @@ impl<'g> Decoder<'g> {
 
     /// `quiet`: without the LM head and the sampler (prompt tokens whose prediction nobody reads).
     pub(super) fn record(&self, quiet: bool) -> Result<Recorded<'g>> {
-        self.record_step(quiet, None)
+        self.record_step(quiet, None, false, None)
     }
 
     // Some requests raw scores, None retains the normal sampling path.
-    fn record_step(&self, quiet: bool, scores: Option<[u32; 2]>) -> Result<Recorded<'g>> {
+    fn record_step(
+        &self,
+        quiet: bool,
+        scores: Option<[u32; 2]>,
+        log_routes: bool,
+        empty: Option<Commands<'g>>,
+    ) -> Result<Recorded<'g>> {
         let (k, s) = (&self.k, &self.s);
         let step = self.step.addr;
         let base = self.scratch.buffer.addr;
         let mut sec: Vec<(&'static str, usize)> = Vec::new();
-        let mut r: Recorder<'g> = if self.span && !self.timed {
+        let mut r: Recorder<'g> = if let Some(cmd) = empty {
+            debug_assert!(log_routes && !self.timed && !self.span);
+            cmd.rerecord()?
+        } else if self.span && !self.timed {
             self.gpu.record_span()?
         } else {
             self.gpu.record(self.timed)?
@@ -203,6 +212,13 @@ impl<'g> Decoder<'g> {
                         &mut r, &k.mv, &l.moe, &s.moe, s.mixed, s.out, 1, routed, shared,
                     );
                     r.barrier();
+                    if log_routes {
+                        let (dst, off) = self.elog_dst(il).ok_or_else(|| {
+                            gpu::Error::Missing("missing single-step expert log".into())
+                        })?;
+                        r.copy(&self.scratch.buffer, s.moe.ids - base, dst, off, 32);
+                        r.barrier();
+                    }
                     pending_layer = Some(il);
                 }
                 pending = Some(Combine {
@@ -301,78 +317,7 @@ impl<'g> Decoder<'g> {
     }
 }
 
-impl<'g> Decoder<'g> {
-    /// Decodes token `tok` at position `pos` and samples the next one. `ple` = the gathered PLE embedding
-    /// of this position (2048 floats). Returns the sampler output and the timings if `timed`.
-    pub fn step(
-        &mut self,
-        tok: u32,
-        pos: u32,
-        ple: &[f32],
-        p: &SampleParams,
-    ) -> Result<(SampleOut, Option<gpu::Timings>)> {
-        assert!(
-            pos < self.ctx,
-            "position {pos} beyond the context {}",
-            self.ctx
-        );
-        assert_eq!(ple.len(), 2048);
-        assert_eq!(self.awaiting, 0, "accept() the last window first");
-        self.flush()?;
-        self.tier_before(tier::TRUNK, pos, 1)?;
-        let tw = std::time::Instant::now();
-        // SAFETY: the GPU is idle between steps (run waits for completion).
-        let b = unsafe { self.step.bytes_mut() };
-        b[0..4].copy_from_slice(&pos.to_le_bytes());
-        b[4..8].copy_from_slice(&tok.to_le_bytes());
-        let o = STEP_PLE as usize;
-        for (i, v) in ple.iter().enumerate() {
-            b[o + 4 * i..o + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        let o = STEP_PARAMS as usize;
-        b[o..o + p.as_bytes().len()].copy_from_slice(p.as_bytes());
-        self.host.write_s += tw.elapsed().as_secs_f64();
-        let t = self.gpu.run(self.cmd.as_ref().unwrap())?;
-        self.h_src = HSrc::Plain { next: pos + 1 };
-        let o = STEP_OUT as usize;
-        let tr = std::time::Instant::now();
-        let out = SampleOut::from_bytes(&b[o..o + SampleOut::BYTES as usize]);
-        self.host.readback_s += tr.elapsed().as_secs_f64();
-        Ok((out, t))
-    }
-
-    /// [`Decoder::step`] for a token whose prediction is not needed (every prompt token but the last):
-    /// the same step without the LM head (417 MB of weights) and the sampler. All state (KV, indexer,
-    /// GDN, PLE history) and the final residual (the MTP block's hidden row) are written exactly as by
-    /// `step`; the logits and the sampler output keep their old contents.
-    pub fn step_quiet(&mut self, tok: u32, pos: u32, ple: &[f32]) -> Result<Option<gpu::Timings>> {
-        assert!(
-            pos < self.ctx,
-            "position {pos} beyond the context {}",
-            self.ctx
-        );
-        assert_eq!(ple.len(), 2048);
-        assert_eq!(self.awaiting, 0, "accept() the last window first");
-        self.flush()?;
-        self.tier_before(tier::TRUNK, pos, 1)?;
-        if self.cmd_quiet.is_none() {
-            let (c, _, res_final) = self.record(true)?;
-            assert_eq!(res_final, self.res_final);
-            self.cmd_quiet = Some(c);
-        }
-        // SAFETY: the GPU is idle between steps (run waits for completion).
-        let b = unsafe { self.step.bytes_mut() };
-        b[0..4].copy_from_slice(&pos.to_le_bytes());
-        b[4..8].copy_from_slice(&tok.to_le_bytes());
-        let o = STEP_PLE as usize;
-        for (i, v) in ple.iter().enumerate() {
-            b[o + 4 * i..o + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        let t = self.gpu.run(self.cmd_quiet.as_ref().unwrap())?;
-        self.h_src = HSrc::Plain { next: pos + 1 };
-        Ok(t)
-    }
-}
+mod run;
 mod scores;
 
 #[cfg(test)]

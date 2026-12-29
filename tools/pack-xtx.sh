@@ -4,14 +4,27 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 features=()
+checks=()
+profile=()
 policy=poll
-if [[ $# == 1 && $1 == --blocking-wait ]]; then
-    features=(--features gpu/blocking-wait)
-    policy=blocking
-elif [[ $# != 0 ]]; then
-    echo "usage: $0 [--blocking-wait]" >&2
-    exit 2
-fi
+while (( $# )); do
+    case "$1" in
+        --blocking-wait)
+            features+=(--features gpu/blocking-wait)
+            policy=blocking
+            ;;
+        --kv-overlap)
+            features+=(--features engine/kv-overlap)
+            checks=(--kv-overlap)
+            profile=(xtx_profiles.py)
+            ;;
+        *)
+            echo "usage: $0 [--blocking-wait] [--kv-overlap]" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
 build="$PWD/target/xtx-bundle"
 mkdir -p "$build"
 stage=$(mktemp -d "$build/xtx.XXXXXXXX")
@@ -21,7 +34,7 @@ export RUSTFLAGS="--remap-path-prefix=$HOME=/home/user --remap-path-prefix=${CAR
 
 cargo build --locked --release -p server -p cli -p benchrun --bins "${features[@]}" \
     --message-format=json-render-diagnostics |
-    python3 -IB tools/harness/h00_release_features.py --wait "$policy" >&2
+    python3 -IB tools/harness/h00_release_features.py --wait "$policy" "${checks[@]}" >&2
 strip -o "$stage/crimson-server" "$build/release/crimson-server"
 for name in crimson bench-env bench-endpoint; do
     strip -o "$stage/$name" "$build/release/$name"
@@ -45,12 +58,15 @@ if wanted:
     sys.exit(f"missing test executables {wanted}")
 ' "$stage"
 
+if (( ${#profile[@]} )); then
+    cp tools/c102/xtx_profiles.py "$stage/"
+fi
 cp bench/workloads/{copy,long,reason,novel}.txt tools/check-image-cache.py "$stage/"
 (
     cd "$stage"
     printf '%s\n' "$policy" >wait-policy.txt
     files=(crimson-server crimson bench-env bench-endpoint device-test load-test wait-policy.txt
-           copy.txt long.txt reason.txt novel.txt check-image-cache.py)
+           copy.txt long.txt reason.txt novel.txt check-image-cache.py "${profile[@]}")
     # rustc remaps source spans, but literals such as env!("CARGO_MANIFEST_DIR")
     # can still leak a build path. Refuse to create an archive on a match.
     python3 -IB - "$OLDPWD" "${files[@]}" <<'PYTHON'

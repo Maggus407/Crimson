@@ -76,6 +76,34 @@ pub(in crate::decode::prefill) fn expert_bytes(u: u32, stream: bool) -> u64 {
     expert_s(0, u).1 + if stream { stream::BYTES } else { 0 }
 }
 
+impl Addrs {
+    /// The scratch as chunk `p` of a batch sees it: its own rows of everything per token of the batch.
+    pub(super) fn part(&self, p: Part) -> Addrs {
+        let o = u64::from(p.at);
+        let res = self.res + o * 8192 * 4;
+        Addrs {
+            res,
+            step: self.step + 4 * o,
+            rounds: self.rounds + 16 * u64::from(p.at / ATT_ROUND),
+            ple: self.ple + o * 2048 * 4,
+            // the hidden row before the chunk: the last one of the chunk before it
+            hc: if p.at == 0 { self.hc } else { res - 8192 * 4 },
+            ..*self
+        }
+    }
+    /// [`Addrs::part`] for the MoE sublayer: the mixer writes the experts' input and the shared expert
+    /// its output where they stay until all chunks are through.
+    pub(super) fn moe_part(&self, p: Part) -> Addrs {
+        let (o, w) = (u64::from(p.at), &self.wide);
+        Addrs {
+            mixed16: w.x16 + gemm::x_bytes(p.at, 2048),
+            out: w.out + o * 2048 * 4,
+            inj: [self.inj[0], w.inj + o * 16],
+            ..self.part(p)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

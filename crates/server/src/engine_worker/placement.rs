@@ -8,6 +8,7 @@ use gpu::{Gpu, Heap, HeapBudget};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
+mod expert;
 mod limits;
 
 pub type Report = Arc<Mutex<Value>>;
@@ -53,7 +54,7 @@ pub(crate) fn configure(
     {
         return Err("--heap-snapshot needs --print-plan, which excludes --print-config".into());
     }
-    if (gpu::paged_ple() || validation_mode()) && opt.placement.report.is_none() {
+    if (gpu::paged_ple() || limits::validation_mode()) && opt.placement.report.is_none() {
         opt.placement.report = Some(Default::default());
     }
     if opt.host_expert_layers > 0 {
@@ -296,7 +297,8 @@ pub(super) fn load(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(DeviceWeights, Setup), Failure> {
     g.set_device_keep(opt.placement.keep);
-    if opt.seqs <= 2 && !opt.placement.enabled() && !gpu::paged_ple() && !validation_mode() {
+    if opt.seqs <= 2 && !opt.placement.enabled() && !gpu::paged_ple() && !limits::validation_mode()
+    {
         let reserves = limits::reserves(g, w, opt, special)?;
         let (dw, _) = engine::weights::load_reserved(
             g,
@@ -325,7 +327,7 @@ pub(super) fn load(
         );
     }
     let snapshot = |phase| {
-        let cap = validation_cap(opt.placement.cap, phase)?;
+        let cap = limits::validation_cap(opt.placement.cap, phase)?;
         Snapshot::read(g, cap).map_err(Failure::Unavailable)
     };
     let s = snapshot("select")?;
@@ -353,6 +355,9 @@ pub(super) fn load(
                 Failure::Unavailable(why)
             }
         })?;
+    if expert::requested(opt) {
+        expert::describe(&mut report, &a, &now).map_err(Failure::Unavailable)?;
+    }
     describe_cost(&mut report, &a, &now, park, opt.host_cache_budget);
     let cache = if opt.disk_requested {
         select::describe_disk(&mut report, &a, &now, opt.host_cache_budget)
@@ -382,18 +387,3 @@ pub(super) fn load(
 
 #[cfg(test)]
 mod tests;
-
-fn validation_mode() -> bool {
-    cfg!(all(target_os = "linux", feature = "disk-validation"))
-        && std::env::var_os("CRIMSON_VALIDATION_DIR").is_some()
-}
-
-fn validation_cap(cap: Option<u64>, phase: &str) -> Result<Option<u64>, Failure> {
-    #[cfg(all(target_os = "linux", feature = "disk-validation"))]
-    if validation_mode() {
-        return super::run::validation::budget(cap, phase)
-            .map_err(|_| Failure::Unavailable("invalid validation pressure".into()));
-    }
-    let _ = phase;
-    Ok(cap)
-}

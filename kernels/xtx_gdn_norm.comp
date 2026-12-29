@@ -1,0 +1,40 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Same arguments and wave32 reduction as gdn_gnorm. Overlap the
+// independent store for the next commit with this window's reduction.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf o;
+    F32Buf z;
+    F32Buf gamma;
+    F32Buf y;
+    float eps;
+    uint zs;
+    F32Buf qkv;
+    F32Buf ba;
+    F32Buf st_qkv;
+    F32Buf st_ba;
+} p;
+
+shared float part[4];
+void main() {
+    uint k = gl_GlobalInvocationID.x, col = gl_WorkGroupID.y;
+    float v = p.o.v[4096u * col + k];
+    float zz = p.z.v[p.zs * col + k];
+    float g = p.gamma.v[gl_LocalInvocationIndex];
+
+    if (uint64_t(p.st_qkv) != 0ul) {
+        p.st_qkv.v[8192u * col + k] = p.qkv.v[8192u * col + k];
+        p.st_qkv.v[8192u * col + 4096u + k] = p.qkv.v[8192u * col + 4096u + k];
+        if (k < 64u) p.st_ba.v[64u * col + k] = p.ba.v[64u * col + k];
+    }
+    float ss = subgroupAdd(v * v);
+    if (subgroupElect()) part[gl_SubgroupID] = ss;
+    barrier();
+    float tot = part[0] + part[1] + part[2] + part[3];
+    float sc = 1.0 / sqrt(tot / 128.0 + p.eps);
+    p.y.v[4096u * col + k] = v * sc * g * (1.0 / (1.0 + exp(-zz)));
+}

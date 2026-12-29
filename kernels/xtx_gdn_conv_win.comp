@@ -1,0 +1,87 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Input and output have the same layouts as gdn_conv_win. Select the
+// three committed channels directly, then reduce all columns together.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf step;
+    F32Buf qkv;
+    F32Buf w;
+    F32Buf win;
+    F32Buf outv;
+    F32Buf store;
+    float eps;
+    uint cols;
+    uint stride;
+    uint pad;
+} p;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Taps { vec4 v[]; };
+shared float part[16];
+#include "ordered_sum.glsl"
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint n = min(p.step.v[2], 4u);
+    // Take the last three entries of [win | store[:n]] before
+    // overwriting either buffer. Each channel has exactly one writer.
+    float a = n >= 3u ? p.store.v[8192u * (n - 3u) + c] : p.win.v[8192u * n + c];
+    float b = n >= 2u ? p.store.v[8192u * (n - 2u) + c] : p.win.v[8192u * (n + 1u) + c];
+    float d = n >= 1u ? p.store.v[8192u * (n - 1u) + c] : p.win.v[16384u + c];
+    if (n > 0u) {
+        p.win.v[c] = a;
+        p.win.v[8192u + c] = b;
+        p.win.v[16384u + c] = d;
+    }
+    if (p.cols == 0u) return;
+
+    vec4 f;
+    if ((uint64_t(p.w) & 15ul) == 0ul) {
+        f = Taps(uint64_t(p.w)).v[c];
+    } else {
+        f = vec4(p.w.v[4u * c], p.w.v[4u * c + 1u], p.w.v[4u * c + 2u], p.w.v[4u * c + 3u]);
+    }
+    float inputs[4], u[4];
+    [[unroll]] for (uint i = 0u; i < 4u; i++)
+        inputs[i] = i < p.cols ? p.qkv.v[p.stride * i + c] : 0.0;
+
+    bool norm = gl_WorkGroupID.x < 32u;
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        if (i < p.cols) {
+            float x = inputs[i];
+            p.store.v[8192u * i + c] = x;
+            float y = 0.0;
+            y += f.x * a;
+            y += f.y * b;
+            y += f.z * d;
+            y += f.w * x;
+            float v = y / (1.0 + exp(-y));
+            u[i] = v;
+            if (norm) {
+                float ss = subgroupAdd(v * v);
+                if (subgroupElect()) part[4u * i + gl_SubgroupID] = ss;
+            }
+            a = b;
+            b = d;
+            d = x;
+        }
+    }
+
+    // Only the Q/K groups share partial sums. All four columns have
+    // disjoint slots, so a single uniform barrier covers the full window.
+    if (norm) barrier();
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        if (i < p.cols) {
+            float v = u[i];
+            if (norm) {
+                uint k = 4u * i;
+                float tot = ordered_sum(part[k], part[k + 1u], part[k + 2u], part[k + 3u]);
+                v *= 1.0 / sqrt(tot / 128.0 + p.eps / 128.0) / sqrt(128.0);
+            }
+            p.outv.v[8192u * i + c] = v;
+        }
+    }
+}

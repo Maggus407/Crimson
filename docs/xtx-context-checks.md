@@ -1,5 +1,9 @@
 # Guarded long-context checks on the RX 7900 XTX
 
+The [0.4.0 XTX profiles](c102.md) use a different memory layout and
+automatic host expert placement. The guarded checks below retain the
+original profiles for comparison.
+
 Use a dedicated checkout and the verified local two-shard Qwen4-35B-A3B UD-IQ4_XS model. Keep the desktop reserve and the automatic clock profile. The launcher leaves the current model service and clock settings alone. The launcher queues on the common benchmark lock. After acquiring it, a running model, insufficient memory or a non-automatic clock profile blocks startup.
 
 ## 500K

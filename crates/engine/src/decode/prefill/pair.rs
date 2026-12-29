@@ -6,6 +6,7 @@
 //! pairs only fully shared partials and computes each boundary separately.
 
 use super::*;
+pub(super) mod fragment;
 
 pub(super) const PARTIALS: u32 = crate::attn::MAX_CELLS.div_ceil(128);
 
@@ -106,6 +107,41 @@ pub(super) struct Local {
     pub(super) read: Kernel,
 }
 
+impl Local {
+    #[cfg(feature = "kv-sweep")]
+    pub(super) fn new(g: &Gpu, k: u64, v: u64, pin: u32) -> Result<Self> {
+        use crate::pending::Pending;
+        let make = |name, spv, spec: &[u32]| {
+            g.kernel(name, spv, 32, spec)
+                .map(|p| Pending::new(p, |p| g.destroy_kernel(p)))
+        };
+        let prep = make("sweep_prep", kernels::SWEEP_ATTN_PREP, &[1, 0, 0])?;
+        // Even at 1M the mapped cell offset fits u32 under this bound.
+        let read = if pin <= 573440 && compact_attention(g) {
+            let spv = if fragment::enabled(g)? {
+                kernels::SWEEP_REGS_PF_XTX_ATTN
+            } else {
+                kernels::SWEEP_PF_XTX_ATTN
+            };
+            let k = make("sweep_xtx_attn", spv, &[])?;
+            static REPORTED: std::sync::Once = std::sync::Once::new();
+            REPORTED.call_once(|| eprintln!("engine: XTX compact attention (sweep)"));
+            k
+        } else {
+            make("sweep_read", kernels::SWEEP_PF_ATTN_INDEPENDENT, &[0, 0])?
+        };
+        let dense = make("sweep_pair", kernels::SWEEP_PF_ATTN_PAIR, &[0, 0])?;
+        Ok(Self {
+            k,
+            v,
+            pin,
+            prep: prep.commit(),
+            read: read.commit(),
+            dense: dense.commit(),
+        })
+    }
+}
+
 pub(super) struct Pair {
     pub(super) local: Option<Local>,
     dense: Option<Dense>,
@@ -115,6 +151,12 @@ pub(super) struct Pair {
     /// `pf_stage` for a tiered cache (TODO DC3).
     stage: Option<Kernel>,
     pub(super) stats: Option<stage_stats::Stats>,
+}
+
+/// Uses the same 128-cell partials. The compact kernel only reads device
+/// addresses, so host/ring reads always use the original independent path.
+pub(super) fn compact_attention(gpu: &Gpu) -> bool {
+    xtx::enabled(gpu) && std::env::var("PF_XTX_ATTN").as_deref() == Ok("1")
 }
 
 impl Pair {
@@ -142,7 +184,18 @@ impl Pair {
         Ok(Some(Pair {
             local: None,
             dense,
-            attn: gpu.kernel(name, spv, 32, &[0, 0])?,
+            attn: if hot == 0 && ctx <= 131072 && compact_attention(gpu) {
+                let spv = if fragment::enabled(gpu)? {
+                    kernels::REGS_PF_XTX_ATTN
+                } else {
+                    kernels::PF_XTX_ATTN
+                };
+                let k = gpu.kernel("pf_xtx_attn", spv, 32, &[])?;
+                eprintln!("engine: XTX compact attention (resident)");
+                k
+            } else {
+                gpu.kernel(name, spv, 32, &[0, 0])?
+            },
             ring: (hot != 0)
                 .then(|| gpu.kernel(name, spv, 32, &[0, hot]))
                 .transpose()?,

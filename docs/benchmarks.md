@@ -4,6 +4,10 @@
 
 ## Decode speed and prompt length
 
+See the [0.4.0 XTX profiles](c102.md) for paired measurements with up to
+one million input tokens, including time to first token, the number of
+generated tokens and the memory layout used in each test.
+
 The [README tables](../README.md#performance) group results by where the model
 weights live. Crimson defaults to 131,072 positions. With the expert weights on
 the GPU, a user can get fast decode even when there is too little free VRAM

@@ -32,9 +32,12 @@ def output(*args):
     return subprocess.check_output(args, text=True, timeout=30).strip()
 
 
-def check(archive, policy):
+def check(archive, policy, *, kv_overlap=False):
+    inputs = INPUTS.copy()
+    if kv_overlap:
+        inputs["xtx_profiles.py"] = Path("tools/c102/xtx_profiles.py")
     commit = output("git", "rev-parse", "HEAD")
-    expected = PROGRAMS | INPUTS.keys() | {"SHA256SUMS", "wait-policy.txt"}
+    expected = PROGRAMS | inputs.keys() | {"SHA256SUMS", "wait-policy.txt"}
     with tempfile.TemporaryDirectory() as tmp, tarfile.open(archive, "r:gz") as tar:
         root = Path(tmp)
         if sorted(tar.getnames()) != sorted(expected) or not all(
@@ -49,7 +52,7 @@ def check(archive, policy):
                 if path and os.fsencode(path) in data:
                     raise ValueError(f"private build path in {name}")
             hashes[name] = hashlib.sha256(data).hexdigest()
-            if name in INPUTS and data != INPUTS[name].read_bytes():
+            if name in inputs and data != inputs[name].read_bytes():
                 raise ValueError(f"{name} differs from checkout")
             if name in PROGRAMS and (
                 not data.startswith(b"\x7fELF")
@@ -87,5 +90,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("policy", choices=("poll", "blocking"))
+    parser.add_argument("--kv-overlap", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(check(args.archive, args.policy)))
+    print(json.dumps(check(args.archive, args.policy, kv_overlap=args.kv_overlap)))

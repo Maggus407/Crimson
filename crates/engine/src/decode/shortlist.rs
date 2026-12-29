@@ -112,7 +112,7 @@ impl<'g> Decoder<'g> {
     pub fn set_shortlist(&mut self, ids: &[u32], ring: u32) -> Result<()> {
         // Validate before invalidating an existing shortlist and its commands.
         let plan = plan_shortlist(ids, ring)?;
-        self.cmd_draft.clear();
+        self.invalidate_drafts();
         self.cmd_mtp = None;
         self.seats_stale();
         if let Some(sl) = self.short.take() {

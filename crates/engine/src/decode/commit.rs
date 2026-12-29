@@ -23,17 +23,42 @@ impl<'g> Decoder<'g> {
         }
     }
 
-    /// Commits the accepted columns of the last window into the recurrent state now (GDN states, conv
-    /// windows, PLE history) instead of leaving it to the next window: needed before anything else reads
-    /// that state (a plain [`Decoder::step`] does it by itself). No-op when nothing is pending.
-    pub fn flush(&mut self) -> Result<()> {
-        assert_eq!(self.awaiting, 0, "accept() the last window first");
-        if self.commit == 0 {
+    /// Optional preload of lazy command streams for the standard verify
+    /// widths. Only record; no submission or modification of sequence data.
+    /// The normal address/shape invalidations still apply. In tiered mode,
+    /// leave window allocation lazy unless retired recordings can be reused.
+    pub fn prepare_verification(&mut self) -> Result<()> {
+        if std::env::var("CRIMSON_RECORD_POOL").as_deref() != Ok("ready")
+            || self.timed
+            || self.span
+            || self.seq_count() != 1
+            || self.vision()
+            || !self.kv_q8
+            || self.wide.is_some()
+            || !Self::xtx_prefill_for(&self.gpu.name, pf_max(), pf_batch())
+        {
             return Ok(());
         }
-        if self.commit as usize > MAX_COLS {
-            return self.flush_wide();
+        let start = std::time::Instant::now();
+        self.ensure_commit()?;
+        let mut count = 0;
+        if self.kv_hot == self.ctx || self.recycling() || self.fixed_directory() {
+            for cols in 1..=MAX_COLS {
+                if self.cmd_win[cols - 1].is_none() {
+                    let cmd = self.record_window(cols as u32, false, false, None)?;
+                    self.cmd_win[cols - 1] = Some(cmd);
+                    count += 1;
+                }
+            }
         }
+        eprintln!(
+            "engine: prepared verify windows={count} commit=1 us={}",
+            start.elapsed().as_micros()
+        );
+        self.prepare_drafts()
+    }
+
+    fn ensure_commit(&mut self) -> Result<()> {
         if self.cmd_flush.is_none() {
             let (k, s) = (&self.k, &self.ws);
             let step = self.step.addr;
@@ -56,6 +81,21 @@ impl<'g> Decoder<'g> {
             r.barrier_host();
             self.cmd_flush = Some(r.finish()?);
         }
+        Ok(())
+    }
+
+    /// Commits the accepted columns of the last window into the recurrent state now (GDN states, conv
+    /// windows, PLE history) instead of leaving it to the next window: needed before anything else reads
+    /// that state (a plain [`Decoder::step`] does it by itself). No-op when nothing is pending.
+    pub fn flush(&mut self) -> Result<()> {
+        assert_eq!(self.awaiting, 0, "accept() the last window first");
+        if self.commit == 0 {
+            return Ok(());
+        }
+        if self.commit as usize > MAX_COLS {
+            return self.flush_wide();
+        }
+        self.ensure_commit()?;
         let tw = std::time::Instant::now();
         // SAFETY: the GPU is idle between steps (run waits for completion).
         let b = unsafe { self.step.bytes_mut() };

@@ -29,6 +29,10 @@ impl Kernels {
         let down = kernels::GEMM_EXP_Q4_K;
         let fast = xtx::enabled(gpu);
         Ok(Kernels {
+            #[cfg(feature = "kv-overlap")]
+            history: (fast && gpu.has_copy_queue())
+                .then(|| gpu.kernel("pf_xtx_history", kernels::PF_XTX_HISTORY, 32, &[]))
+                .transpose()?,
             prefetch: fast
                 .then(|| {
                     if parts > 1 {
@@ -68,10 +72,14 @@ impl Kernels {
     }
     pub(in crate::decode::prefill) fn each(self) -> impl Iterator<Item = Kernel> {
         let rest = [self.gate_up, self.down, self.gather, self.combine];
-        self.sort
+        let all = self
+            .sort
             .into_iter()
             .chain(rest)
             .chain(self.prefetch)
-            .chain(self.chain)
+            .chain(self.chain);
+        #[cfg(feature = "kv-overlap")]
+        let all = all.chain(self.history);
+        all
     }
 }

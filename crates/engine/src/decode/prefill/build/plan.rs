@@ -87,7 +87,10 @@ impl Prefill {
         } else {
             batch::Wide::default()
         };
+        let directory =
+            xtx::directory(name, ctx, tiered, tk, u).map(|n| take("expert directory", n));
         let a = Addrs {
+            directory,
             res,
             xn16: xn,
             scale,

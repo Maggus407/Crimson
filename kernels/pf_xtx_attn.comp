@@ -1,0 +1,247 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Independent Q8 attention for the XTX. Each group computes one 128-cell
+// partial for eight query heads. The selection, order of the WMMA products,
+// softmax reductions and partial layout match pf_attn_independent.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Q8 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    U32Buf step;
+    U32Buf selection;
+    F32Buf q;
+    uint64_t kc;
+    uint64_t vc;
+    F32Buf part;
+    float scale;
+    uint cols;
+    // Keep PairArgs offsets for the local and pinned paths. Host and ring
+    // addresses are only dereferenced by the original tiered kernel.
+    uint64_t kh;
+    uint64_t vh;
+    uint64_t smap;
+    uint64_t sk;
+    uint64_t sv;
+    uint slots;
+    uint ring_end;
+#ifdef KV_SWEEP
+    uint pin;
+    uint layer;
+#endif
+} p;
+
+#ifdef KV_SWEEP
+#include "kv_sweep.glsl"
+#endif
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ROW gl_CooperativeMatrixLayoutRowMajor
+
+const float AS = 1024.0;
+const float NEG = -1.0 / 0.0;
+
+// Two 8 KiB arrays. Query tiles expire before the softmax writes its
+// weights. Each wave reuses its own pair of packed f16 tiles as one
+// f32 accumulator after the last multiply. The optional register path
+// uses the matrix coordinates verified by pf_xtx_fragment_layout.
+shared uint query_or_weight[2048];
+shared uint tile[8 * 256];
+
+uint two(vec2 v) { return packFloat2x16(f16vec2(v)); }
+
+void unpack16(uvec4 data, float d, uint at) {
+    [[unroll]] for (uint t = 0u; t < 4u; t++) {
+        int a = int(data[t]);
+        tile[at + 2u * t] = two(d * vec2(bitfieldExtract(a, 0, 8), bitfieldExtract(a, 8, 8)));
+        tile[at + 2u * t + 1u] = two(d * vec2(bitfieldExtract(a, 16, 8), bitfieldExtract(a, 24, 8)));
+    }
+}
+
+// One lane per selected 4-cell block, replicated across waves. The mask
+// counts logical cells, before applying the optional physical page map.
+uint byte_offset(uint block, uint group, uint lane, uint head) {
+    uint cell = subgroupShuffle(block, group * 4u + (lane >> 3u)) * 4u + ((lane >> 1u) & 3u);
+#ifdef KV_SWEEP
+    cell = physical_cell(cell, p.pin, p.layer);
+#endif
+    return (cell * 2u + head) * 272u;
+}
+
+void main() {
+    uint col = gl_WorkGroupID.y >> 1, head = gl_WorkGroupID.y & 1u;
+    uint c = gl_WorkGroupID.x, nch = gl_NumWorkGroups.x;
+    uint w = gl_SubgroupID, lane = gl_SubgroupInvocationID, dim = gl_LocalInvocationIndex;
+    uint sel = col * 516u;
+    uint pos = p.step.v[0] + col;
+    uint complete = p.selection.v[sel + 512u];
+    uint count = 4u * complete + ((pos + 1u) & 3u);
+    uint base = ((col * 16u + head * 8u) * nch + c) * 258u;
+    if (c * 128u >= count) {
+        if (lane == 0u) {
+            p.part.v[base + w * nch * 258u] = NEG;
+            p.part.v[base + w * nch * 258u + 1u] = 0.0;
+        }
+        return;
+    }
+    uint visible = min(count - c * 128u, 128u);
+    uint index = c * 32u + lane;
+    uint block = index < complete ? p.selection.v[sel + index] : pos / 4u;
+    uint local_offset = w * 256u + (lane >> 1) * 8u + (lane & 1u) * 128u;
+
+    // Eight real query heads and eight zero rows.
+    [[unroll]] for (uint h = 0u; h < 8u; h += 2u) {
+        uint qi = col * 4096u + (head * 8u + h) * 256u + dim;
+        query_or_weight[dim * 8u + h / 2u] = two(vec2(p.q.v[qi], p.q.v[qi + 256u]));
+        query_or_weight[dim * 8u + h / 2u + 4u] = 0u;
+    }
+    barrier();
+
+    // K. Keep all eight scales across iterations and start two independent
+    // reads before decoding. Only the register path replicates a key row.
+    {
+#ifdef XTX_REGISTERS
+        // Both half waves hold the same 16 rows of the A operand.
+        // Leave the B operand to coopMatLoad, as in the portable branch.
+        uint klane = lane & 15u;
+        bool ok = w * 16u + klane < visible;
+        Q8 key = Q8(p.kc + uint64_t(byte_offset(block, w, 2u * klane, head)));
+        uvec4 scales = ok ? key.v[0] : uvec4(0);
+        ACC scores = ACC(0.0);
+        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            float d = unpackHalf2x16(scales[k >> 1u])[k & 1u];
+            uvec4 pair[2];
+            [[unroll]] for (uint i = 0u; i < 2u; i++)
+                pair[i] = ok ? key.v[1u + 2u * k + i] : uvec4(0);
+            [[unroll]] for (uint t = 0u; t < 2u; t++) {
+                uvec4 data = pair[t];
+                MA a;
+                MB b;
+                coopMatLoad(b, query_or_weight, (2u * k + t) * 128u, 8u, ROW);
+                [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                    int word = int(data[u]);
+                    [[unroll]] for (uint v = 0u; v < 4u; v++) {
+                        a[4u * u + v] = float16_t(d * float(bitfieldExtract(word, int(8u * v), 8)));
+                    }
+                }
+                scores = coopMatMulAdd(a, b, scores);
+            }
+        }
+        // The accumulator holds alternating rows of one column. Keep
+        // eight columns in head order with two padding words per head.
+        if ((lane & 15u) < 8u) {
+            [[unroll]] for (uint t = 0u; t < 8u; t++) {
+                uint cell = w * 16u + t * 2u + (lane >> 4u);
+                tile[(lane & 7u) * 130u + cell] = floatBitsToUint(scores[t]);
+            }
+        }
+#else
+        bool ok = w * 16u + (lane >> 1u) < visible;
+        Q8 key = Q8(p.kc + uint64_t(byte_offset(block, w, lane, head)));
+        uvec4 scales = ok ? key.v[0] : uvec4(0);
+        ACC scores = ACC(0.0);
+        for (uint k = 0u; k < 8u; k += 2u) {
+            uvec4 data[2];
+            [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                data[i] = ok ? key.v[1u + 2u * (k + i) + (lane & 1u)] : uvec4(0);
+            }
+            [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                unpack16(data[i], unpackHalf2x16(scales[k >> 1u])[i], local_offset);
+                subgroupBarrier();
+                [[unroll]] for (uint t = 0u; t < 2u; t++) {
+                    MA a;
+                    MB b;
+                    coopMatLoad(a, tile, w * 256u + t * 128u, 8u, ROW);
+                    coopMatLoad(b, query_or_weight, (2u * (k + i) + t) * 128u, 8u, ROW);
+                    scores = coopMatMulAdd(a, b, scores);
+                }
+                subgroupBarrier();
+            }
+        }
+        coopMatStore(scores, tile, w * 256u, 16u, ROW);
+#endif
+    }
+    barrier();
+
+    // Softmax. Two groups of 16 lanes per wave reduce one head each.
+    {
+        bool high = lane >= 16u;
+        uint row = 2u * w + (lane >> 4), start = 8u * (lane & 15u);
+        uint off = (start >> 4) * 128u + row * 8u + ((start & 15u) >> 1);
+        if (w < 4u) {
+            float s[8], mx = NEG;
+            [[unroll]] for (uint t = 0u; t < 8u; t++) {
+                uint slot = start + t;
+#ifdef XTX_REGISTERS
+                s[t] = slot < visible ? uintBitsToFloat(tile[row * 130u + slot]) * p.scale : NEG;
+#else
+                s[t] = slot < visible ? uintBitsToFloat(tile[slot * 16u + row]) * p.scale : NEG;
+#endif
+                mx = max(mx, s[t]);
+            }
+            float lo_max = subgroupMax(high ? NEG : mx), hi_max = subgroupMax(high ? mx : NEG);
+            float peak = high ? hi_max : lo_max;
+            float e[8], sum = 0.0;
+            [[unroll]] for (uint t = 0u; t < 8u; t++) {
+                e[t] = s[t] == NEG ? 0.0 : exp(s[t] - peak);
+                sum += e[t];
+            }
+            float lo_sum = subgroupAdd(high ? 0.0 : sum), hi_sum = subgroupAdd(high ? sum : 0.0);
+            [[unroll]] for (uint t = 0u; t < 8u; t += 2u)
+                query_or_weight[off + t / 2u] = two(vec2(e[t], e[t + 1u]) * AS);
+            if ((lane & 15u) == 0u) {
+                uint at = base + row * nch * 258u;
+                p.part.v[at] = peak;
+                p.part.v[at + 1u] = high ? hi_sum : lo_sum;
+            }
+        } else {
+            [[unroll]] for (uint t = 0u; t < 4u; t++) query_or_weight[off + t] = 0u;
+        }
+    }
+    barrier();
+
+    // V. Each wave now owns 32 dimensions. Both the codes and the scale
+    // must be zero on masked lanes to preserve the original WMMA result.
+    ACC acc[2];
+    acc[0] = ACC(0.0);
+    acc[1] = ACC(0.0);
+    for (uint t = 0u; t < 8u; t++) {
+        bool ok = t * 16u + (lane >> 1u) < visible;
+        Q8 value = Q8(p.vc + uint64_t(byte_offset(block, t, lane, head)));
+        MA a;
+        coopMatLoad(a, query_or_weight, t * 128u, 8u, ROW);
+        uvec4 data = ok ? value.v[1u + 2u * w + (lane & 1u)] : uvec4(0);
+        float d = ok ? unpackHalf2x16(value.v[0][w >> 1u])[w & 1u] : 0.0;
+        unpack16(data, d, local_offset);
+        subgroupBarrier();
+        [[unroll]] for (uint i = 0u; i < 2u; i++) {
+            MB b;
+            coopMatLoad(b, tile, w * 256u + i * 128u, 8u, ROW);
+            acc[i] = coopMatMulAdd(a, b, acc[i]);
+        }
+        subgroupBarrier();
+    }
+    // Store consecutive dimensions across a half wave.
+    uint d = lane & 15u;
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+#ifdef XTX_REGISTERS
+        [[unroll]] for (uint t = 0u; t < 4u; t++) {
+            uint row = 2u * t + (lane >> 4);
+            uint ob = base + row * nch * 258u + 2u + 32u * w + 16u * i + d;
+            p.part.v[ob] = acc[i][t] * (1.0 / AS);
+        }
+#else
+        coopMatStore(acc[i], tile, w * 256u, 16u, ROW);
+        subgroupBarrier();
+        [[unroll]] for (uint t = 0u; t < 4u; t++) {
+            uint row = 2u * t + (lane >> 4);
+            uint ob = base + row * nch * 258u + 2u + 32u * w + 16u * i + d;
+            p.part.v[ob] = uintBitsToFloat(tile[w * 256u + row * 16u + d]) * (1.0 / AS);
+        }
+        subgroupBarrier();
+#endif
+    }
+}

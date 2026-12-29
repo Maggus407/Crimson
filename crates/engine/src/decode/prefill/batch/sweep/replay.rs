@@ -119,7 +119,7 @@ impl Replay {
             pf.a = self.base.part(p);
             d.pf_mixer(r, pf, &l.hc_attn, p.n, pf.a.res, pending, pf.a.inj[0]);
             r.barrier();
-            d.pf_attn(r, pf, w, c, p.n, p.nr, START + p.at, IA);
+            d.pf_attn(r, pf, w, c, p.n, p.nr, START + p.at, IA, false);
             r.barrier();
             if let Some(sel) = &d.pf_sel {
                 r.copy(

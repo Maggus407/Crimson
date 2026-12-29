@@ -2,7 +2,7 @@
 //! (Navi31, gfx1100) only.
 //!
 //! Design (see `research/05-memory-plan.md`):
-//! - One compute-only queue (two for queue-probe), one thread.
+//! - One thread, one compute queue by default. Optional same-family queue for copies.
 //! - No descriptor sets: every kernel gets its buffers as 64-bit device addresses in a push-constant
 //!   block of at most 256 bytes. All pipelines share one pipeline layout.
 //! - Memory comes from three heaps ([`Heap`]). Big allocations are carved from arenas of ≤ 2 GiB
@@ -91,8 +91,12 @@ pub struct Gpu {
     pub device: ash::Device,
     pdev: vk::PhysicalDevice,
     queue: vk::Queue,
+    #[cfg(feature = "kv-overlap")]
+    copy_queue: bool,
     pub queue_family: u32,
     cmd_pool: vk::CommandPool,
+    // At most one idle primary. Destroying cmd_pool frees its allocation.
+    scratch_command: Option<exec::ScratchCommand>,
     query_pool: vk::QueryPool,
     layout: vk::PipelineLayout,
     mem_props: vk::PhysicalDeviceMemoryProperties,
@@ -120,6 +124,7 @@ pub struct Gpu {
 
 mod clock;
 pub use clock::HostClock;
+
 /// Vulkan handles have explicit destruction. Until Gpu owns them, unwind
 /// partial initialization in reverse order on every error path.
 struct Rollback<F: FnOnce()>(Option<F>);
@@ -221,13 +226,23 @@ impl Gpu {
                 exts.push(FAULT_EXT.as_ptr());
             }
 
-            let prio = [1.0f32; 1 + cfg!(feature = "queue-probe") as usize];
-            if qf[queue_family as usize].queue_count < prio.len() as u32 {
+            let multiple = qf[queue_family as usize].queue_count >= 2;
+            if cfg!(feature = "queue-probe") && !multiple {
                 return Err(Error::Missing("second compute queue for probe".into()));
             }
+            // Only request the extra queue for the opt-in cold Q8 path.
+            // A single-queue device continues to use serial history copies.
+            let copy_queue = cfg!(feature = "kv-overlap")
+                && !cfg!(feature = "transfer-profile")
+                && multiple
+                && name.contains("RX 7900 XTX")
+                && std::env::var("PF_C102_STREAM").as_deref() == Ok("1");
+            let queues = 1 + usize::from(cfg!(feature = "queue-probe") || copy_queue);
+            let priorities = [1.0f32; 2];
+            let prio = &priorities[..queues];
             let qci = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue_family)
-                .queue_priorities(&prio)];
+                .queue_priorities(prio)];
             let f10 = vk::PhysicalDeviceFeatures::default()
                 .shader_int64(true)
                 .shader_int16(true)
@@ -330,6 +345,8 @@ impl Gpu {
                 device,
                 pdev,
                 queue,
+                #[cfg(feature = "kv-overlap")]
+                copy_queue,
                 queue_family,
                 cmd_pool,
                 query_pool,
@@ -339,6 +356,7 @@ impl Gpu {
                 memory_types,
                 ts_period_ns: props.limits.timestamp_period as f64,
                 ts_valid_bits: qf[queue_family as usize].timestamp_valid_bits,
+                scratch_command: exec::ScratchCommand::configured(&name),
                 name,
                 driver_version: props.driver_version,
                 priority,

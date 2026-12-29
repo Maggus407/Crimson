@@ -20,6 +20,14 @@
 use super::*;
 use crate::attn::HOT_AHEAD;
 
+/// Host allocation and release times nested in the sweep's slot clear.
+#[derive(Default)]
+pub(super) struct SlotTiming {
+    pub(super) budget_ns: u128,
+    pub(super) allocate_ns: u128,
+    pub(super) free_ns: u128,
+}
+
 /// See the module text.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Tier {
@@ -167,8 +175,12 @@ impl<'g> Decoder<'g> {
 
     /// Slot cache (TODO T3): empties the maps of the group's caches — no block has a slot then.
     /// Their counters of slots given out so far go into [`super::trace::Acc::promoted`] first.
-    pub(super) fn slots_clear(&mut self, which: usize) -> Result<()> {
-        let hands = self.slot_hand_sums()?;
+    pub(super) fn slots_clear(
+        &mut self,
+        which: usize,
+        timing: Option<&mut SlotTiming>,
+    ) -> Result<()> {
+        let hands = self.slot_hand_sums(timing)?;
         self.trace.promoted[which] += hands[which];
         let c = self.cache_layout();
         let n = self.slotbufs.len();
@@ -273,7 +285,7 @@ impl<'g> Decoder<'g> {
             // bound so far. A cut back to a position at or above it rewrites no cell that has a slot;
             // one below it (or another sequence in host memory, `tier_replaced`) empties the map.
             if pos < self.slot_top[which] {
-                self.slots_clear(which)?;
+                self.slots_clear(which, None)?;
                 self.slot_top[which] = 0;
             }
             let top = (pos + n + HOT_AHEAD).saturating_sub(self.kv_hot);
@@ -300,35 +312,6 @@ impl<'g> Decoder<'g> {
     /// Cumulative tier bookkeeping (take differences between readings).
     pub fn tier_acc(&self) -> super::trace::Acc {
         self.trace
-    }
-
-    /// Blocks promoted into the slot cache over the decoder's life, (trunk caches, MTP cache) (TODO
-    /// DC2): one small submission that reads every cache's counter. Zeros without slots.
-    pub fn slot_promotions(&self) -> Result<[u64; 2]> {
-        let h = self.slot_hand_sums()?;
-        Ok([0, 1].map(|g| self.trace.promoted[g] + h[g]))
-    }
-
-    /// The `hand` counters of the slot blocks (slots given out since the last clear), summed per group.
-    fn slot_hand_sums(&self) -> Result<[u64; 2]> {
-        let n = self.slotbufs.len();
-        if n == 0 {
-            return Ok([0, 0]);
-        }
-        let mut st = self.gpu.buffer(Heap::Host, 4 * n as u64)?;
-        let r = self.gpu.once(|r| {
-            for (i, b) in self.slotbufs.iter().enumerate() {
-                r.copy(b, 0, &st, 4 * i as u64, 4);
-            }
-        });
-        // SAFETY: the copy has finished (`once` waits); a mapped host buffer of 4 n bytes
-        let words: Vec<u64> = unsafe { st.bytes_mut() }
-            .chunks_exact(4)
-            .map(|w| u32::from_le_bytes(w.try_into().unwrap()) as u64)
-            .collect();
-        self.gpu.free(st);
-        r?;
-        Ok([words[..n - 1].iter().sum(), words[n - 1]])
     }
 
     /// Host memory then holds the cells below `len` of every cache (for [`Decoder::park`]).
@@ -389,6 +372,7 @@ impl<'g> Decoder<'g> {
     }
 }
 mod hosts;
+mod slots;
 
 #[cfg(test)]
 mod tests;

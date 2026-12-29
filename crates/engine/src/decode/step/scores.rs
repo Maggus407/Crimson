@@ -23,7 +23,7 @@ impl<'g> Decoder<'g> {
         }
         self.flush()?;
         self.tier_before(tier::TRUNK, pos, 1)?;
-        let (cmd, _, _) = self.record_step(false, Some(labels))?;
+        let (cmd, _, _) = self.record_step(false, Some(labels), false, None)?;
         // SAFETY: all preceding work has completed. run waits for the
         // host barrier and fence before the output words are read.
         let b = unsafe { self.step.bytes_mut() };

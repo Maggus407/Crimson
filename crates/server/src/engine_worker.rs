@@ -261,7 +261,10 @@ fn session(
         && opt.vision.is_none()
         && opt.depth.drafts() == 2
     {
-        result = dec.configure_expert_replica(&dw).map_err(failure);
+        result = dec
+            .configure_expert_replica(&dw)
+            .and_then(|_| dec.prepare_verification())
+            .map_err(failure);
     }
     let mut sess = Session::for_decoder(&dec);
     sess.set_park_budget(setup.park);

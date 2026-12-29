@@ -77,7 +77,7 @@ impl<'g> Decoder<'g> {
         } else if self.span && !self.timed {
             self.gpu.record_span()?
         } else {
-            self.gpu.record(self.timed)?
+            self.begin_prefill(commands::Part::Batch)?
         };
         let mut m = 0usize;
         let mut pending: Option<Combine> = None;
@@ -147,7 +147,7 @@ impl<'g> Decoder<'g> {
                     match &l.mixer {
                         Mixer::Gdn(w, st) => self.pf_gdn(&mut r, pf, w, *st, n, nr),
                         Mixer::Attn(w, c) => {
-                            if self.pf_attn(&mut r, pf, w, c, n, nr, pos0, il / 4) {
+                            if self.pf_attn(&mut r, pf, w, c, n, nr, pos0, il / 4, false) {
                                 pf.stage_samples = Some(il / 4 + 1);
                             }
                         }
@@ -326,7 +326,11 @@ impl<'g> Decoder<'g> {
                 } else {
                     self.gpu.run(&cmd)?
                 };
-                Ok((t, res, cmd.take_roofline()))
+                let roof = cmd.take_roofline();
+                if t.is_none() && roof.is_none() && !self.kv_trace() {
+                    self.retire_prefill(commands::Part::Batch, cmd);
+                }
+                Ok((t, res, roof))
             })
         };
         self.pf = Some(pf);

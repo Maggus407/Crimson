@@ -1,0 +1,56 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// One wave owns two rows. Keep both in registers while the previous
+// window is committed and then while the speculative columns run.
+// Dot products and the wave32 reduction have the same order as in
+// gdn_delta_win. Only accepted columns are written to the state.
+#include "gdn_window.glsl"
+
+layout(local_size_x = 64) in;
+
+void main() {
+    uint j = gl_WorkGroupID.y;
+    uint lane = gl_SubgroupInvocationID;
+    uint head = (j % 16u) * 32u + lane;
+    uint row = j * 128u + 4u * gl_WorkGroupID.x + 2u * gl_SubgroupID;
+    uint n = min(p.step.v[2], 4u);
+    vec4 s[2];
+    [[unroll]] for (uint r = 0u; r < 2u; r++)
+        s[r] = p.s.v[(row + r) * 32u + lane];
+
+    F32Buf old_v = F32Buf(uint64_t(p.st_qkv) + 4096u * 4u);
+    for (uint i = 0u; i < n; i++) {
+        float beta, decay;
+        gate(p.st_ba, i, j, beta, decay);
+        vec4 k = p.st_qkv.v[2048u * i + 512u + head];
+        [[unroll]] for (uint r = 0u; r < 2u; r++) {
+            s[r] = s[r] * decay;
+            float kv = subgroupAdd(dot(s[r], k));
+            float d = (old_v.v[8192u * i + row + r] - kv) * beta;
+            s[r] += k * d;
+        }
+    }
+    if (n > 0u) {
+        [[unroll]] for (uint r = 0u; r < 2u; r++)
+            p.s.v[(row + r) * 32u + lane] = s[r];
+    }
+
+    // cols may also be zero for a commit without new tokens.
+    F32Buf v = F32Buf(uint64_t(p.qkv) + 4096u * 4u);
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        if (i < p.cols) {
+            float beta, decay;
+            gate(p.ba, i, j, beta, decay);
+            vec4 k = p.qkv.v[2048u * i + 512u + head];
+            vec4 q = p.qkv.v[2048u * i + head];
+            [[unroll]] for (uint r = 0u; r < 2u; r++) {
+                s[r] = s[r] * decay;
+                float kv = subgroupAdd(dot(s[r], k));
+                float d = (v.v[8192u * i + row + r] - kv) * beta;
+                s[r] += k * d;
+                float o = subgroupAdd(dot(s[r], q));
+                if (lane == 0u) p.o.v[4096u * i + row + r] = o * (1.0 / sqrt(128.0));
+            }
+        }
+    }
+}

@@ -310,6 +310,9 @@ impl Commands<'_> {
 
 impl Drop for Commands<'_> {
     fn drop(&mut self) {
+        if self.cb == vk::CommandBuffer::null() {
+            return;
+        }
         unsafe {
             self.gpu
                 .device

@@ -1,13 +1,9 @@
-//! One complete decode step on the GPU (TODO 4.11): token id in, sampled token id out, everything in
-//! between in one recorded command buffer that replays for every token.
+//! One recorded GPU command buffer replays the full decode step for each token.
+//! Embedding feeds four streams through 40 layers of PLE, HC, GDN or sparse attention,
+//! and MoE. A final mixer, LM head and sampler produce the next token.
 //!
-//! embed (+ 4 identical streams) → for each of the 40 layers: [layer 1: PLE key/value mat-vecs → PLE
-//! injection] → HC mixer (attn side) → GDN or sparse attention → combine → HC mixer (ffn side) → MoE →
-//! combine → final mixer + LM head → sampler.
-//!
-//! Per-token inputs live in the step buffer (BAR, host-mapped): word 0 = position, word 1 = token id,
-//! the PLE gathered embedding (computed on the host from the n-gram table, [`model::ple`]), the sampler
-//! parameters; the sampler writes its [`SampleOut`] there too. The MTP block is not part of this path.
+//! The host-mapped step buffer holds position, token id, the PLE embedding from
+//! [`model::ple`], sampling parameters and [`SampleOut`]. MTP runs separately.
 
 use crate::attn::{AttnCache, AttnKernels, AttnScratch, AttnW};
 use crate::gdn::{GdnKernels, GdnScratch, GdnState, GdnStore, GdnW, STEP_COMMIT_WORD};
@@ -53,7 +49,9 @@ mod memory;
 mod mixer;
 pub use memory::MemoryReport;
 mod mtp;
+use mtp::MtpRun;
 mod pair;
+mod prompt_rows;
 pub use pair::DraftAsk;
 mod shortlist;
 use shortlist::DraftRows;
@@ -199,6 +197,8 @@ pub struct Decoder<'g> {
     /// cache (as `caches`), and per group the cell below which blocks may have slots.
     kv_slots: u32,
     slotbufs: Vec<Buffer>,
+    /// Decoder-wide scratch, overwritten in full before every counter read.
+    slot_readback: Option<std::cell::RefCell<Buffer>>,
     slot_top: [u32; 2],
     /// Sequences with images (TODO V6): `u32 [cell][4]` = M-RoPE position (t, y, x, -) of every cell.
     mpos: Option<Buffer>,
@@ -267,6 +267,8 @@ pub struct Decoder<'g> {
     slot_free: Vec<Buffer>,
     /// Chunked prefill ([`Decoder::prefill`]): kernels and scratch, allocated on first use.
     pf: Option<Box<prefill::Prefill>>,
+    prompt_rows: Option<Box<prompt_rows::Storage>>,
+    pf_pool: Option<Box<prefill::commands::Pool<'g>>>,
     replica: Option<Box<replica::Replica<'g>>>,
     /// (tokens, h_nextn buffer) of the last prefill chunk.
     pf_last: (u32, u64),
@@ -276,6 +278,8 @@ pub struct Decoder<'g> {
     host: HostTimes,
     /// Expert-overlap telemetry ([`Decoder::set_expert_log`]); `None` = off.
     elog: Option<experts::ExpertLog<'g>>,
+    /// Only storage, no old sampling counters, routes or command keys.
+    elog_spare: Option<Buffer>,
     /// Tiered-cache bookkeeping time and cells, for the submission trace (`PF_TRACE`, TODO DC1).
     trace: trace::Acc,
     /// Debug (TODO DC1): every prefill chunk copies each round's selected blocks of the 10 trunk
@@ -331,18 +335,10 @@ enum HSrc {
     Lost,
 }
 
-/// How far one MTP step runs.
-#[derive(Clone, Copy)]
-enum MtpRun {
-    /// Only until the attention cache holds the cell (catch-up of a position nobody drafts from).
-    Cell,
-    /// The whole block and the head; the greedy [`SampleOut`] goes to this address.
-    Draft(u64),
-}
-
 impl<'g> Decoder<'g> {
     pub fn destroy(mut self) {
         let g = self.gpu;
+        self.pf_pool = None;
         self.replica = None;
         self.cmd = None;
         self.cmd_quiet = None;
@@ -392,6 +388,7 @@ impl<'g> Decoder<'g> {
             .chain(self.host_spare)
             .chain(self.packed_spare)
             .chain(self.slotbufs)
+            .chain(self.slot_readback.map(std::cell::RefCell::into_inner))
         {
             g.free(b);
         }

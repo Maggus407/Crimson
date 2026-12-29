@@ -204,3 +204,54 @@ fn rollback_two_marks() {
     assert_eq!((a.len(), a.done, a.marked()), (b.len(), b.done, None));
     assert!(a.maps == b.maps);
 }
+
+#[test]
+fn suffix_preparation_preserves_rewrites_and_buffer_ownership() {
+    for room in [0, 512] {
+        let mut session = super::super::Session::default();
+        let base: Vec<u32> = (0..4096).map(|i| (i * 13 + 19) % 103).collect();
+        let mut append = base.clone();
+        append.extend(3..170);
+        let mut rewrite = base.clone();
+        rewrite.extend(170..312);
+        for prompt in [base.clone(), append, rewrite, base, vec![36; 4096]] {
+            let (mut index, seq) = session.index_for(&prompt, room).join().unwrap();
+            assert_eq!(index.tokens(), prompt);
+            assert!(index.toks.capacity() >= prompt.len() + room);
+            if let Some(mut seq) = seq {
+                assert_ne!(seq.as_ptr(), index.tokens().as_ptr());
+                assert_eq!(seq, prompt);
+                let storage = seq.as_ptr();
+                seq.extend(std::iter::repeat_n(5, room));
+                assert_eq!(seq.as_ptr(), storage);
+                seq[0] = 900;
+                assert_eq!(index.tokens(), prompt);
+            } else {
+                assert_eq!(room, 0);
+            }
+            index.mark();
+            let mut reference = SuffixIndex::over(prompt.clone());
+            let storage = index.tokens().as_ptr();
+            for id in prompt.iter().take(512) {
+                index.feed(&[*id]);
+                reference.feed(&[*id]);
+                assert_eq!(index.propose(8), reference.propose(8));
+            }
+            if room != 0 {
+                assert_eq!(index.tokens().as_ptr(), storage);
+            }
+            session.keep_index(Some(index));
+        }
+    }
+}
+
+#[test]
+fn discarded_preparation_keeps_no_session_state() {
+    let mut session = super::super::Session::default();
+    let first = session.index_for(&[3; 64], 64);
+    drop(first.join().unwrap());
+    assert!(session.index.is_none());
+    let (fresh, seq) = session.index_for(&[5; 64], 64).join().unwrap();
+    assert_eq!(fresh.tokens(), [5; 64]);
+    assert_eq!(seq.unwrap(), [5; 64]);
+}

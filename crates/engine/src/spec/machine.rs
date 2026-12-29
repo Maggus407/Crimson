@@ -58,7 +58,7 @@ pub struct Gen<'a> {
     t0: Instant,
     phase: Phase,
     /// The suffix index: built beside the prompt, joined when the prompt is in.
-    index_job: Option<std::thread::JoinHandle<suffix::SuffixIndex>>,
+    index_job: Option<suffix::IndexJob>,
     index: suffix::SuffixIndex,
     adaptive: adaptive::Controller,
     full_two: full_two::Gate,
@@ -80,6 +80,7 @@ pub struct Gen<'a> {
     hints: gather::WindowHints,
     /// Rounds: every token with a known id; `seq[pos0]` is the next one the trunk decodes.
     seq: Vec<u32>,
+    move_sequence: bool,
     pos0: usize,
     eog: bool,
     cancelled: bool,
@@ -122,7 +123,16 @@ impl<'a> Gen<'a> {
         st.seq = dec.seq_active();
         st.switch_s = t.elapsed().as_secs_f64();
         // TODO C2 / C3 / C7: request-local suffix index, built over the prompt beside the prompt's GPU work
-        let index_job = cfg.suffix.map(|_| sess.index_for(prompt));
+        let move_sequence = std::env::var("CRIMSON_SESSION_MOVE").as_deref() == Ok("1");
+        let index_job = cfg.suffix.map(|_| {
+            let reserve =
+                if move_sequence && std::env::var("CRIMSON_SESSION_PREP").as_deref() == Ok("1") {
+                    finish::extra(np, cfg.n)
+                } else {
+                    0
+                };
+            sess.index_for(prompt, reserve)
+        });
         let (start, ch, match_prefill) = begin(dec, sess, &mut st, prompt, &plan, &cfg, next)?;
         sess.start_lease(&mut st, dec, start);
         let (keep, hdrs) = sess.keep(np - 1, cfg.ckpt_every > 0 || match_prefill);
@@ -161,6 +171,7 @@ impl<'a> Gen<'a> {
             window_ple: Vec::new(),
             hints: gather::WindowHints::default(),
             seq: Vec::new(),
+            move_sequence,
             pos0: np - 1,
             eog: false,
             cancelled: false,
@@ -261,7 +272,11 @@ impl<'a> Gen<'a> {
         }
         // committed tokens are fed before each proposal; the region starts where the prompt ends
         let t_join = Instant::now();
-        self.index = (self.index_job.take()).map_or_else(Default::default, |h| h.join().unwrap());
+        let (index, ready) = self
+            .index_job
+            .take()
+            .map_or_else(Default::default, |h| h.join().unwrap());
+        self.index = index;
         self.index.mark();
         self.st.pre_join_s = t_join.elapsed().as_secs_f64();
         self.region = self.cfg.suffix.map_or(suffix::Region::Answer, |p| {
@@ -272,7 +287,8 @@ impl<'a> Gen<'a> {
         }
         self.st.prompt_s = self.t0.elapsed().as_secs_f64();
         // seq = every token with a known id; seq[pos0] = id_last is the next one the trunk decodes
-        self.seq = prompt.to_vec();
+        self.seq =
+            ready.unwrap_or_else(|| finish::sequence(prompt, self.cfg.n, self.move_sequence));
         self.pos0 = np - 1;
         self.t_gen = Instant::now();
         self.last_ck = np - 1;
@@ -323,30 +339,7 @@ impl<'a> Gen<'a> {
             if cfg.images.is_empty() && !self.private_side && self.st.swarm.is_none() {
                 dec.sweep_step(pos as u32, chunk as u32, (np - 1) as u32)?;
             }
-            let ples = match self.ahead.take() {
-                Some((p, n, v)) if p == pos && n == chunk => v,
-                stale => gather::prompt(
-                    self.w,
-                    prompt,
-                    pos,
-                    chunk,
-                    stale.map(|(_, _, v)| v).unwrap_or_default(),
-                ),
-            };
-            let w = self.w;
-            let spare = std::mem::take(&mut self.spare);
-            let (r, v) = std::thread::scope(|s| {
-                let h = (next.1 >= chunk_min())
-                    .then(|| s.spawn(move || gather::prompt(w, prompt, next.0, next.1, spare)));
-                let r =
-                    dec.prefill_cells(&prompt[pos..pos + chunk], pos as u32, &ples, spec, &rows);
-                (r, h.map(|h| h.join().unwrap()))
-            });
-            r?;
-            if let Some(v) = v {
-                self.spare = ples;
-                self.ahead = Some((next.0, next.1, v));
-            }
+            self.gather_prefill(dec, pos, chunk, next, &rows)?;
             self.pos += chunk;
             if self.pos == np - 1 {
                 dec.sweep_finish()?;

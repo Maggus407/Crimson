@@ -18,6 +18,8 @@ use super::*;
 use crate::decode::ckpt::Saved;
 mod experts;
 mod layout;
+#[cfg(feature = "kv-overlap")]
+mod overlap;
 mod stream;
 #[cfg(all(test, feature = "kv-replay"))]
 pub(super) mod sweep;
@@ -71,6 +73,8 @@ pub(super) struct Kernels {
     combine: Kernel,
     prefetch: Option<Kernel>,
     chain: Option<Kernel>,
+    #[cfg(feature = "kv-overlap")]
+    history: Option<Kernel>,
 }
 mod pipelines;
 
@@ -93,34 +97,6 @@ fn parts(nr: u32) -> Vec<Part> {
             }
         })
         .collect()
-}
-
-impl Addrs {
-    /// The scratch as chunk `p` of a batch sees it: its own rows of everything per token of the batch.
-    fn part(&self, p: Part) -> Addrs {
-        let o = u64::from(p.at);
-        let res = self.res + o * 8192 * 4;
-        Addrs {
-            res,
-            step: self.step + 4 * o,
-            rounds: self.rounds + 16 * u64::from(p.at / ATT_ROUND),
-            ple: self.ple + o * 2048 * 4,
-            // the hidden row before the chunk: the last one of the chunk before it
-            hc: if p.at == 0 { self.hc } else { res - 8192 * 4 },
-            ..*self
-        }
-    }
-    /// [`Addrs::part`] for the MoE sublayer: the mixer writes the experts' input and the shared expert
-    /// its output where they stay until all chunks are through.
-    fn moe_part(&self, p: Part) -> Addrs {
-        let (o, w) = (u64::from(p.at), &self.wide);
-        Addrs {
-            mixed16: w.x16 + gemm::x_bytes(p.at, 2048),
-            out: w.out + o * 2048 * 4,
-            inj: [self.inj[0], w.inj + o * 16],
-            ..self.part(p)
-        }
-    }
 }
 
 impl<'g> Decoder<'g> {
@@ -153,6 +129,13 @@ impl<'g> Decoder<'g> {
             pf.ring_end = None;
             return result.map(|()| (None, base.res));
         }
+        #[cfg(feature = "kv-overlap")]
+        if !segmented && let Some(bytes) = self.overlap_bytes(pf, pos0, nr) {
+            let result = self.run_overlapped(pf, &base, &parts, pos0, mtp, bytes);
+            pf.a = ordinary;
+            pf.ring_end = None;
+            return result.map(|()| (None, base.res));
+        }
         let n_layers = N_LAYER;
         let groups = parts.len();
         let mut sum: Option<gpu::Timings> = None;
@@ -182,7 +165,7 @@ impl<'g> Decoder<'g> {
                 } else if self.span && !self.timed {
                     self.gpu.record_span()?
                 } else {
-                    self.gpu.record(self.timed)?
+                    self.begin_prefill(commands::Part::Batch)?
                 };
                 if g < extra {
                     if g == 0 {
@@ -223,7 +206,13 @@ impl<'g> Decoder<'g> {
             result = record()
                 .and_then(|mut cmd| match start {
                     Some(t) => self.kv_submit(&mut cmd, pf, pos0, g, nr, t),
-                    None => self.gpu.run(&cmd),
+                    None => {
+                        let t = self.gpu.run(&cmd)?;
+                        if t.is_none() {
+                            self.retire_prefill(commands::Part::Batch, cmd);
+                        }
+                        Ok(t)
+                    }
                 })
                 .map(|t| match (&mut sum, t) {
                     (Some(s), Some(t)) => {
@@ -254,6 +243,21 @@ impl<'g> Decoder<'g> {
         pos0: u32,
         mtp: bool,
         layers: std::ops::Range<usize>,
+    ) {
+        self.record_layers(r, pf, base, parts, pos0, mtp, layers, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_layers(
+        &self,
+        r: &mut Recorder<'g>,
+        pf: &mut Prefill,
+        base: &Addrs,
+        parts: &[Part],
+        pos0: u32,
+        mtp: bool,
+        layers: std::ops::Range<usize>,
+        queued: Option<usize>,
     ) {
         let end = parts.last().unwrap();
         let nr = end.at + end.nr;
@@ -314,7 +318,17 @@ impl<'g> Decoder<'g> {
                 match &l.mixer {
                     Mixer::Gdn(w, st) => self.pf_gdn(r, pf, w, *st, p.n, p.nr),
                     Mixer::Attn(w, c) => {
-                        self.pf_attn(r, pf, w, c, p.n, p.nr, pos0 + p.at, il / 4);
+                        self.pf_attn(
+                            r,
+                            pf,
+                            w,
+                            c,
+                            p.n,
+                            p.nr,
+                            pos0 + p.at,
+                            il / 4,
+                            queued == Some(il),
+                        );
                     }
                 }
                 r.barrier();

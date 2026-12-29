@@ -25,6 +25,7 @@ pub struct GdnKernels {
     pub(crate) norm: Kernel,
     pub(crate) conv_win: Kernel,
     pub(crate) delta_win: Kernel,
+    delta_groups: u32,
     #[cfg(feature = "kernel-tuning")]
     trials: Vec<(String, Kernel, Grid)>,
     #[cfg(feature = "kernel-tuning")]
@@ -33,6 +34,30 @@ pub struct GdnKernels {
 
 impl GdnKernels {
     pub fn new(gpu: &Gpu) -> Result<GdnKernels> {
+        // The layout and the wave reduction are unchanged. Keep tuning
+        // builds on the original baseline and its explicit grid.
+        let verify = !cfg!(feature = "kernel-tuning")
+            && gpu.name.contains("RX 7900 XTX")
+            && std::env::var("CRIMSON_GDN_WINDOW").as_deref() == Ok("1");
+        let (name, code, delta_groups) = if verify {
+            eprintln!("engine: XTX two-row GDN window enabled");
+            ("xtx_gdn_verify", kernels::XTX_GDN_VERIFY, 32)
+        } else {
+            ("gdn_delta_win", kernels::GDN_DELTA_WIN, 4)
+        };
+        let stages = verify && std::env::var("CRIMSON_GDN_EDGES").as_deref() == Ok("1");
+        let (conv, norm) = if stages {
+            eprintln!("engine: XTX GDN window convolution and normalization enabled");
+            (
+                ("xtx_gdn_conv_win", kernels::XTX_GDN_CONV_WIN),
+                ("xtx_gdn_norm", kernels::XTX_GDN_NORM),
+            )
+        } else {
+            (
+                ("gdn_conv_win", kernels::GDN_CONV_WIN),
+                ("gdn_gnorm", kernels::GDN_GNORM),
+            )
+        };
         let kernels = GdnKernels {
             #[cfg(feature = "kernel-tuning")]
             trials: Vec::new(),
@@ -40,9 +65,10 @@ impl GdnKernels {
             active: None,
             conv: gpu.kernel("gdn_conv", kernels::GDN_CONV, 32, &[])?,
             delta: gpu.kernel("gdn_delta", kernels::GDN_DELTA, 32, &[])?,
-            norm: gpu.kernel("gdn_gnorm", kernels::GDN_GNORM, 32, &[])?,
-            conv_win: gpu.kernel("gdn_conv_win", kernels::GDN_CONV_WIN, 32, &[])?,
-            delta_win: gpu.kernel("gdn_delta_win", kernels::GDN_DELTA_WIN, 32, &[])?,
+            norm: gpu.kernel(norm.0, norm.1, 32, &[])?,
+            conv_win: gpu.kernel(conv.0, conv.1, 32, &[])?,
+            delta_win: gpu.kernel(name, code, 32, &[])?,
+            delta_groups,
         };
         #[cfg(feature = "kernel-tuning")]
         let kernels = {
@@ -76,7 +102,7 @@ impl GdnKernels {
         if let Some((_, kernel, Grid::Delta(groups))) = self.active.map(|i| &self.trials[i]) {
             return (kernel, [*groups, 32, 1]);
         }
-        (&self.delta_win, [4, 32, 1])
+        (&self.delta_win, [self.delta_groups, 32, 1])
     }
 
     #[inline]

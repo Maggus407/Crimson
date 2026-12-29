@@ -1,0 +1,101 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// On the XTX, four wave32 subgroups process 16 rows of the same head.
+// Read one block of normalized Q/K jointly. Only the inputs go through
+// LDS. Each wave keeps its four recurrent rows in registers throughout.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 128) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer V4Buf { vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    V4Buf s;
+    V4Buf qkv;
+    F32Buf ba;
+    F32Buf dt_bias;
+    F32Buf a;
+    V4Buf o;
+    uint n;
+    uint ba_stride;
+    uint n_all;
+    uint pad;
+} p;
+
+// Use the folded four-row reduction from pf_xtx_gdn_pair. Each lane
+// ends with the sum for row (lane % 4) using the same addition tree.
+float compact_sum(vec4 x) {
+    uint lane = gl_SubgroupInvocationID;
+    bool odd = (lane & 1u) != 0u;
+    vec2 cur = odd ? x.yw : x.xz;
+    vec2 adj = odd ? x.xz : x.yw;
+    vec2 p2 = cur + subgroupShuffleXor(adj, 1u);
+    bool upper = (lane & 2u) != 0u;
+    float p4 = (upper ? p2.y : p2.x) + subgroupShuffleXor(upper ? p2.x : p2.y, 2u);
+    p4 += subgroupShuffleXor(p4, 4u);
+    p4 += subgroupShuffleXor(p4, 8u);
+    return p4 + subgroupShuffleXor(p4, 16u);
+}
+
+const uint STEPS = 16u;
+const uint WAVES = gl_WorkGroupSize.x / 32u;
+shared vec4 qtile[STEPS * 32u], ktile[STEPS * 32u];
+shared vec4 vtile[STEPS * WAVES];
+shared vec2 gates[STEPS];
+
+void main() {
+    uint head = gl_WorkGroupID.y;
+    uint lane = gl_SubgroupInvocationID;
+    uint ix = gl_LocalInvocationIndex;
+    uint off = (head % 16u) * 32u + lane;
+    uint group = head * 32u + gl_WorkGroupID.x * WAVES;
+    uint row = (group + gl_SubgroupID) * 4u;
+    uint first = row * 32u + lane;
+    vec4 s[4];
+    [[unroll]] for (uint r = 0u; r < 4u; r++) s[r] = p.s.v[first + r * 32u];
+
+    for (uint base = 0u; base < p.n; base += STEPS) {
+        // All waves reach both barriers even with a partial final tile.
+        [[unroll]] for (uint i = gl_SubgroupID; i < STEPS; i += WAVES) {
+            uint t = min(base + i, p.n - 1u);
+            qtile[i * 32u + lane] = p.qkv.v[t * 2048u + off];
+            ktile[i * 32u + lane] = p.qkv.v[t * 2048u + 512u + off];
+        }
+        if (ix < STEPS * WAVES) {
+            uint t = min(base + ix / WAVES, p.n - 1u);
+            vtile[ix] = p.qkv.v[t * 2048u + 1024u + group + ix % WAVES];
+        }
+        if (ix < STEPS) {
+            uint t = min(base + ix, p.n - 1u);
+            uint b = t * p.ba_stride + head;
+            gates[ix] = vec2(p.ba.v[b], p.ba.v[b + 32u]);
+        }
+        barrier();
+        [[unroll]] for (uint i = 0u; i < STEPS; i++) {
+            uint t = base + i;
+            if (t < p.n) {
+                vec4 q = qtile[i * 32u + lane], k = ktile[i * 32u + lane];
+                vec4 v = vtile[i * WAVES + gl_SubgroupID];
+                vec2 ba = gates[i];
+                vec4 dots;
+                [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                    s[r] *= ba.y;
+                    dots[r] = dot(s[r], k);
+                }
+                float y = compact_sum(dots);
+                vec4 kv = vec4(subgroupBroadcast(y, 0u), subgroupBroadcast(y, 1u),
+                               subgroupBroadcast(y, 2u), subgroupBroadcast(y, 3u));
+                vec4 d = (v - kv) * ba.x;
+                [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                    s[r] += k * d[r];
+                    dots[r] = dot(s[r], q);
+                }
+                float value = compact_sum(dots) * (1.0 / sqrt(128.0));
+                if (lane < 4u) F32Buf(uint64_t(p.o)).v[t * 4096u + row + lane] = value;
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint r = 0u; r < 4u; r++) p.s.v[first + r * 32u] = s[r];
+    if (lane == 0u)
+        for (uint t = p.n; t < p.n_all; t++) p.o.v[t * 1024u + row / 4u] = vec4(0.0);
+}

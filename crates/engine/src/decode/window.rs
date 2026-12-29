@@ -19,6 +19,7 @@ impl<'g> Decoder<'g> {
     ) -> Result<(Commands<'g>, u64)> {
         let (k, s) = (&self.k, &self.ws);
         let step = self.step.addr;
+        let batch = if log { self.route_batch(cols) } else { None };
         // (step header, first column, columns) per sequence; the second with its own buffers
         let second = split.map(|(a, b)| {
             assert_eq!(a + b, cols);
@@ -26,7 +27,12 @@ impl<'g> Decoder<'g> {
         });
         let second = second.as_ref().map(|(sp, a, b)| (sp, *a, *b));
         let own_cols = second.map_or(cols, |(_, a, _)| a);
-        let mut r: Recorder<'g> = if self.span && !self.timed {
+        let mut r: Recorder<'g> = if !quiet
+            && split.is_none()
+            && let Some(r) = self.recycled_window()?
+        {
+            r
+        } else if self.span && !self.timed {
             self.gpu.record_span()?
         } else {
             self.gpu.record(self.timed)?
@@ -177,14 +183,20 @@ impl<'g> Decoder<'g> {
                     }
                 } else {
                     let (routed, shared) = (on("moe") && on("routed"), on("moe") && on("shared"));
+                    let mut moe = s.moe;
+                    if let Some((buf, at, stride)) = batch {
+                        moe.ids = buf.addr + at + (il as u64) * stride;
+                    }
                     k.moe.record_parts(
-                        &mut r, &k.mv, &l.moe, &s.moe, s.mixed, s.out, cols, routed, shared,
+                        &mut r, &k.mv, &l.moe, &moe, s.mixed, s.out, cols, routed, shared,
                     );
                 }
                 r.barrier();
                 // the router's ids of this layer, before the next layer's router rewrites them (a
                 // barrier lies between: the next mixer's)
-                if let (true, 1, Some((dst, off))) = (log, side, self.elog_dst(il)) {
+                if let (true, 1, Some((dst, off))) =
+                    (log && batch.is_none(), side, self.elog_dst(il))
+                {
                     let src = &self.wscratch.buffer;
                     r.copy(src, s.moe.ids - src.addr, dst, off, cols as u64 * 32);
                 }
@@ -194,6 +206,11 @@ impl<'g> Decoder<'g> {
                 });
                 m += 1;
             }
+        }
+        // The last MoE barrier covers all N_LAYER unique slices.
+        if let Some((src, at, stride)) = batch {
+            let (dst, _) = self.elog_dst(0).expect("private routes");
+            r.copy(src, at, dst, 0, stride * N_LAYER as u64);
         }
         self.record_mixer(
             &mut r,
@@ -357,7 +374,7 @@ impl<'g> Decoder<'g> {
         let t = self.gpu.run(cmd)?;
         let res = *res;
         if log {
-            self.elog_read(cols);
+            self.elog_read_window(cols);
         }
         self.win_last = (cols as u32, res);
         self.win_pos = pos;

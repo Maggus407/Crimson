@@ -3,6 +3,24 @@
 Measurements and the history of every subsystem are in `TODO.md` and `TODO-history.md`; this file lists
 what changes for someone who uses the engine.
 
+## 0.4.0
+
+- The Linux RX 7900 XTX bundles include [opt-in profiles](docs/c102.md)
+  for 64K, 128K, 512K and 1M text contexts. Use `xtx_profiles.py` to
+  inspect the memory plan and server commands. The default window stays
+  at 128K. Source builds can enable the profiles with `engine/kv-overlap`.
+- The long profiles overlap KV transfers with independent GPU work,
+  reuse device memory for expert weights during decode and choose the
+  number of host layers within the available memory budget. At one million
+  input tokens, the measured cold prose request took 184.55 s including
+  512 generated tokens, down from 261.90 s.
+- A separate [experimental two-sequence configuration](docs/server.md)
+  can keep two 512K Q8 conversations. The sequences share checkpoint
+  capacity under tight host memory budgets. Thanks to @JinDongLi2002 for
+  [requesting this](https://github.com/Maggus407/Crimson/issues/33).
+- Explicit KV sweep layouts now go through the same checks during
+  memory planning and load.
+
 ## 0.3.1
 
 - On Linux, `--disk-cache` now hashes model shards in parallel at startup.

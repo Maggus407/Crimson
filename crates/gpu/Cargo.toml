@@ -15,6 +15,7 @@ validation-paged-ple = []
 transfer-profile = []
 queue-probe = []
 kv-sweep = []
+kv-overlap = ["kv-sweep"]
 
 [dependencies]
 stdio = { path = "../stdio" }

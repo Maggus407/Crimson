@@ -310,6 +310,7 @@ impl<'a> Gen<'a> {
             dec.shortlist_add(t);
         }
         self.seq.extend(&taken);
+        dec.observe_experts(experts.as_ref(), n_cols, self.produced())?;
         self.pos0 += n_cols;
         self.tl.commit_s += lap(&mut t);
         if let Some(f) = hooks.on_tokens.as_mut() {

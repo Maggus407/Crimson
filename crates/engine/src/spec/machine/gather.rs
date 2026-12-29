@@ -1,4 +1,4 @@
-//! PLE storage belongs to one generation. A prompt and its weights are immutable
+//! Live PLE rows belong to one generation. A prompt and its weights are immutable
 //! for that lifetime, so position and count identify a prefetched slice.
 use crate::decode::{MAX_COLS, MAX_VERIFY_COLS, trace};
 use model::{Weights, ple};
@@ -9,6 +9,72 @@ const TILE: usize = 128;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod pages;
+
+impl super::Gen<'_> {
+    pub(super) fn gather_prefill(
+        &mut self,
+        dec: &mut super::Decoder,
+        pos: usize,
+        chunk: usize,
+        next: (usize, usize),
+        rows: &[(usize, &[f32])],
+    ) -> super::Result<()> {
+        let (w, ids, spec) = (self.w, self.prompt, self.spec);
+        let ples = match self.ahead.take() {
+            Some((p, n, v)) if p == pos && n == chunk => v,
+            stale => prompt(
+                w,
+                ids,
+                pos,
+                chunk,
+                stale
+                    .map(|(_, _, v)| v)
+                    .unwrap_or_else(|| dec.prompt_storage(0)),
+            ),
+        };
+        let mut spare = std::mem::take(&mut self.spare);
+        let prefetch = next.1 >= super::chunk_min();
+        if prefetch && spare.capacity() == 0 {
+            spare = dec.prompt_storage(1);
+        }
+        if !prefetch && !dec.pooled_rows() {
+            // As in the original path, the spare is no longer needed
+            // before issuing this last submission.
+            drop(std::mem::take(&mut spare));
+        }
+        let mut ahead = None;
+        let result = if dec.pooled_gather_thread() {
+            // The caller records/submits Vulkan commands on its own
+            // thread. Only immutable inputs and owned rows cross over.
+            rayon::in_place_scope(|s| {
+                if prefetch {
+                    let buf = std::mem::take(&mut spare);
+                    let dst = &mut ahead;
+                    s.spawn(move |_| *dst = Some(prompt(w, ids, next.0, next.1, buf)));
+                }
+                dec.prefill_cells(&ids[pos..pos + chunk], pos as u32, &ples, spec, rows)
+            })
+        } else {
+            std::thread::scope(|s| {
+                let h = prefetch.then(|| {
+                    let buf = std::mem::take(&mut spare);
+                    s.spawn(move || prompt(w, ids, next.0, next.1, buf))
+                });
+                let r = dec.prefill_cells(&ids[pos..pos + chunk], pos as u32, &ples, spec, rows);
+                ahead = h.map(|h| h.join().unwrap());
+                r
+            })
+        };
+        result?;
+        if let Some(v) = ahead {
+            self.spare = ples;
+            self.ahead = Some((next.0, next.1, v));
+        } else {
+            dec.return_prompt_storage([ples, spare]);
+        }
+        Ok(())
+    }
+}
 
 pub(super) fn prompt(
     w: &Weights,

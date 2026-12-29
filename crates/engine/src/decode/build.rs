@@ -2,7 +2,10 @@
 
 use super::*;
 mod pending;
+mod size;
 use crate::pending::Pending;
+use size::step_scratch;
+pub use size::text_buffers;
 
 fn check_layout(ctx: u32, hot: u32, q8: bool, seqs: usize) -> Result<()> {
     if !crate::attn::valid_layout(ctx, hot, q8, seqs) {
@@ -231,11 +234,23 @@ impl<'g> Decoder<'g> {
             });
         }
         let ple_store = wscratch.alloc(STORE_BYTES)?.addr;
+        let slot_readback = if sweep.is_some()
+            && !slotbufs.is_empty()
+            && std::env::var("CRIMSON_EK_SLOT_REUSE").as_deref() == Ok("1")
+        {
+            let bytes = 4 * slotbufs.len() as u64;
+            let buffer = Pending::new(gpu.buffer(Heap::Host, bytes)?, free);
+            eprintln!("engine: slot readback reserved bytes={bytes}");
+            Some(buffer)
+        } else {
+            None
+        };
         #[cfg(feature = "multi-gpu")]
         let stage = multi::Stage::new(gpu, span)?;
         let d = Decoder {
             #[cfg(feature = "multi-gpu")]
             stage,
+            slot_readback: slot_readback.map(|b| std::cell::RefCell::new(b.commit())),
             mpos: mpos.map(Pending::commit),
             mpos_tail: (0, 0),
             image_prompt: false,
@@ -292,6 +307,7 @@ impl<'g> Decoder<'g> {
             awaiting: 0,
             host: HostTimes::default(),
             elog: None,
+            elog_spare: None,
             win_last: (0, 0),
             cmd_flush: None,
             h_src: HSrc::Zero,
@@ -303,6 +319,8 @@ impl<'g> Decoder<'g> {
             slots: Vec::new(),
             slot_free: Vec::new(),
             pf: None,
+            prompt_rows: prompt_rows::Storage::new(gpu, kv_q8, timed, vision, seqs),
+            pf_pool: prefill::commands::Pool::configured(gpu),
             replica: None,
             pf_last: (0, 0),
             ahead: Vec::new(),
@@ -318,70 +336,4 @@ impl<'g> Decoder<'g> {
         };
         pending::initialize(d, seqs)
     }
-}
-
-fn step_scratch(ab: impl IntoIterator<Item = u64>) -> u64 {
-    let mut sizes: Vec<u64> = Vec::new();
-    sizes.extend(HcFusedScratch::BYTES);
-    sizes.extend(GdnScratch::BYTES);
-    sizes.extend(ab);
-    sizes.extend(MoeScratch::BYTES);
-    sizes.extend([
-        8192 * 4,
-        8192 * 4,
-        2048 * 4,
-        16,
-        16,
-        2048 * 4,
-        8192 * 4,
-        2048 * 4,
-        N_VOCAB as u64 * 4,
-        cand_bytes(N_VOCAB),
-        WIN_BYTES,
-        8192 * 4,
-        8192 * 4,
-        4 * 4096 * 4,
-    ]);
-    sizes.extend(HcScratch::BYTES);
-    sizes.iter().map(|s| s.next_multiple_of(256)).sum()
-}
-
-/// Requested bytes for the shared decoder and its resident seats prior to
-/// prefill, shortlist and host checkpoint allocations (text worker).
-pub fn text_buffers(ctx: u32, hot: u32, q8: bool, seqs: usize) -> Result<u64> {
-    check_layout(ctx, hot, q8, seqs)?;
-    let seats = seqs as u64;
-    let n = (0..N_LAYER).filter(|&i| !is_attn(i)).count() as u64;
-    let slots = crate::attn::seq_slots(ctx, hot, seqs);
-    let mut cache = AttnCache::bytes_hot(ctx, q8, hot);
-    if slots > 0 {
-        cache += AttnCache::slot_bytes(ctx, q8, slots);
-    }
-    let stores: u64 = GdnStore::BYTES
-        .iter()
-        .map(|b| b.next_multiple_of(256))
-        .sum();
-    let mut seat = n * (GdnState::BYTES.next_multiple_of(256) + stores)
-        + STORE_BYTES
-        + (N_LAYER as u64 - n + 1) * cache;
-    if seqs > 1 {
-        seat += seat::HOME
-            .iter()
-            .map(|b| b.next_multiple_of(256))
-            .sum::<u64>();
-    }
-    let overflow = || gpu::Error::Missing("resident buffer size overflow".into());
-    let mut total = seats
-        .checked_mul(seat)
-        .and_then(|v| v.checked_add(STEP_BYTES + step_scratch(AttnScratch::bytes(ctx))))
-        .ok_or_else(overflow)?;
-    Scratch::alloc(ctx, MAX_COLS as u64, &mut |size| {
-        total = total
-            .checked_add(size.next_multiple_of(256))
-            .ok_or_else(overflow)?;
-        Ok(0)
-    })?;
-    total
-        .checked_add(resident_host_bytes(ctx, hot, q8, seqs))
-        .ok_or_else(overflow)
 }

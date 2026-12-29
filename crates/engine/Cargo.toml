@@ -16,6 +16,7 @@ probe4 = []
 moe-trace = []
 # Opt-in cold K/V placement. The page replay uses the same serial queue.
 kv-sweep = ["gpu/kv-sweep"]
+kv-overlap = ["kv-sweep", "gpu/kv-overlap"]
 kv-replay = ["kv-sweep"]
 # LQ3 readbacks for the standalone forced-token diagnostic only.
 qsa-trace = []

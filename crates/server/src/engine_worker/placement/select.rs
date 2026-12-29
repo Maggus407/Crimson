@@ -77,11 +77,17 @@ pub(super) fn prepared(
         for (layout, batch) in candidates {
             let mut cost = layout.cost_on(Some(name), batch)?;
             cost.keep = opt.placement.keep;
-            let result =
-                cost.choose_prepared(plans, s, count, &order, opt.depth.drafts() > 0, |a| {
+            let mut choose = |n| {
+                cost.choose_prepared(plans, s, n, &order, opt.depth.drafts() > 0, |a| {
                     describe_layout(&mut report, layout, r.hot, batch);
                     describe_cost(&mut report, a, s, r.park, r.cache_limit);
-                });
+                })
+            };
+            let result = if expert::requested(opt) {
+                expert::choose(opt, name, layout, batch, cost.slots, s, choose)
+            } else {
+                choose(count)
+            };
             match result {
                 Ok(a)
                     if best
@@ -105,6 +111,9 @@ pub(super) fn prepared(
         describe_cost(&mut report, &a, s, r.park, r.cache_limit);
         if opt.disk_requested {
             describe_disk(&mut report, &a, s, opt.host_cache_budget);
+        }
+        if expert::requested(opt) {
+            expert::describe(&mut report, &a, s)?;
         }
         Ok(a)
     })();
@@ -170,6 +179,9 @@ pub(super) fn describe_cost(
             "vision_host":c.vision_host,"vision_ram":c.vision_ram,"device_keep":c.keep.bytes(),
             "driver_slack":engine::budget::DRIVER_SLACK,"cache_target":c.host_kv+c.checkpoints+c.park_target,
             "weight_reserve":c.reserve,"system_keep":c.host_keep});
+    if c.sweep_tail != 0 {
+        report["buffers"]["sweep_tail"] = json!(c.sweep_tail);
+    }
 }
 
 pub(super) fn describe_disk(

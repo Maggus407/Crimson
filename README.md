@@ -46,41 +46,53 @@ the answer. The window includes both. These results use 2,048-token chunks.
 When less VRAM was available, the 128K server selected smaller chunks. Code guide
 prefill fell to 4,628 tok/s while decode stayed at 322.5 tok/s.
 
-### Experimental long context · 512K and 1M
+### Opt-in XTX profiles · 64K to 1M
 
-Across five coding tasks, median decode reached **186.3 tokens/s** with
-**500,000 input tokens** and **164.5 tokens/s** with **1,000,000 input tokens**.
-These [optional windows](docs/xtx-context-checks.md) keep some expert weights
-in system RAM. After reading the prompt, Crimson reuses the prefill buffer
-to keep 472 frequently used experts in VRAM during longer answers.
+With **1,000,000 input tokens** in a 1,048,576-token window, Crimson took
+**182.22 s to the first token** and generated **219.0 tok/s** on the prose
+prompt. Across three coding prompts, decode averaged **201.9 tok/s**.
+These cold requests started with the model loaded and no prompt cache hits.
 
-| Workload | Window | Input tokens | Output tokens | Prefill | First text | Decode |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Code review | 512K | 16,385 | 512 | 5,903 tok/s | 2.87 s | 230.5 tok/s |
-| Prose | 512K | 16,385 | 512 | 5,940 tok/s | 2.82 s | 194.3 tok/s |
-| Coding · median | 512K | 500,000 | 512 | 5,222 tok/s | 96.09 s | **186.3 tok/s** |
-| Prose | 512K | 500,000 | 512 | 5,283 tok/s | 94.77 s | 166.3 tok/s |
-| Retrieval | 512K | 500,000 | 41 | 5,179 tok/s | 96.83 s | 197.8 tok/s |
-| Coding · median | 1M | 1,000,000 | 512 | 3,630 tok/s | 275.78 s | **164.5 tok/s** |
-| Prose | 1M | 1,000,000 | 512 | 3,582 tok/s | 279.39 s | 149.8 tok/s |
-| Retrieval | 1M | 1,000,000 | 41 | 3,607 tok/s | 277.78 s | 150.8 tok/s |
+| Workload | Window capacity | Input tokens | Output tokens | Prefill | First token | Decode | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Source code | 65,536 | 64,000 | 512 | 7,129 tok/s | 8.99 s | **319.1 tok/s** | 10.58 s |
+| Source code | 131,072 | 128,000 | 512 | 7,004 tok/s | 18.28 s | **308.8 tok/s** | 19.93 s |
+| Coding | 524,288 | 500,000 | 512 | 6,209 tok/s | 80.59 s | **244.4 tok/s** | 82.62 s |
+| Prose | 524,288 | 500,000 | 512 | 6,210 tok/s | 80.62 s | **233.7 tok/s** | 82.71 s |
+| Coding | 1,048,576 | 1,000,000 | 512 | 5,485 tok/s | 182.34 s | **201.9 tok/s** | 184.87 s |
+| Prose | 1,048,576 | 1,000,000 | 512 | 5,488 tok/s | 182.22 s | **219.0 tok/s** | 184.55 s |
 
-Each coding median covers five cold prompts. The other rows are single cold
-requests. GPU clocks were automatic. The [paired tests](docs/benchmarks.md#long-context-expert-placement)
-showed **29.3% faster decode at 500K** and **27.7% at 1M**. Reading the
-prompt still accounts for most of the wait on a cold request.
+These December 29 measurements used automatic GPU clocks, Q8 KV, F16 prefill
+and two MTP drafts. Rates use total tokens divided by total phase time.
+Times are server means, including decode in the total. Source code used
+temperature 1.0 and two seeds. Coding and prose used temperature 0 with
+thinking off. The two longest windows were **95.4% full before generation**.
 
-**Optional compact prefill for the RX 7900 XTX.** The guarded 512K launcher
-accepts [`--compact-prefill`](docs/xtx-context-checks.md#compact-prefill).
-It can process up to 16,384 tokens in the first expert batch while keeping
-physical chunks at 2,048 tokens. In a matched test with a 61,440-position
-KV ring, the engine used **126.7 MiB less device and BAR memory** than the
-8,192-token default. Median prefill was 6.3% slower on one code prompt
-and 9.2% faster on one prose prompt. The table above uses the original
-settings.
+[Enable the profiles and see paired results](docs/c102.md) ·
+[Earlier long-context measurements](docs/benchmarks.md#long-context-expert-placement)
 
-**Retrieval remains experimental.** The model returned only 3 of 5 current
-records at both depths. Two answers used outdated values.
+The 512K and 1M profiles store the full history in host RAM. The GPU uses
+a 16,384-position ring during decode. A [separate compact prefill option](docs/xtx-context-checks.md#compact-prefill)
+is available for the original 512K profile.
+
+### Near the context limit · 1,048,064 input tokens
+
+These are separate runs with the [public Qwen4 v2 prompts](https://github.com/nicejunjie/Strata-rdna3/tree/v2.0.0/benchmarks/prompts/Qwen4-v2).
+All three input token hashes matched for each task. The first two rows are
+medians over three trials with 256 output tokens, temperature 0 and seed 42.
+The last run used the 512 remaining positions for the answer.
+
+| Workload | Input tokens | Output tokens | Prefill | First visible text | Decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Python | 1,048,064 | 256 | 5,488 tok/s | 191.26 s | **222.6 tok/s** |
+| English | 1,048,064 | 256 | 5,486 tok/s | 191.27 s | **198.6 tok/s** |
+| Python · full window | 1,048,064 | 512 | 5,491 tok/s | 191.16 s | **229.3 tok/s** |
+
+Crimson returned all three requested audit numbers in each trial.
+[Method and per-trial results](docs/c102.md#near-capacity-checks)
+
+**Retrieval remains experimental.** On a separate test, the model returned
+3 of 5 current records at both depths. Two answers used outdated values.
 
 </details>
 

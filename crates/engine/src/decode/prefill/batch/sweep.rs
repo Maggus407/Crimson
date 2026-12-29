@@ -81,7 +81,7 @@ mod parity;
 
 fn with_decoder(
     check: bool,
-    f: fn(&Gpu, Decoder, &model::Weights, &[u32]) -> Result<()>,
+    f: for<'g> fn(&'g Gpu, Decoder<'g>, &model::Weights, &[u32]) -> Result<()>,
 ) -> Result<()> {
     for name in [
         "KV_SLOTS",
@@ -184,7 +184,7 @@ fn with_decoder(
     Ok(())
 }
 
-fn replay_layer(g: &Gpu, mut d: Decoder, w: &model::Weights, ids: &[u32]) -> Result<()> {
+fn replay_layer<'g>(g: &'g Gpu, mut d: Decoder<'g>, w: &model::Weights, ids: &[u32]) -> Result<()> {
     let hot = d.kv_hot;
     d.reset()?;
     let mut rows = vec![0.; BATCH as usize * ple::WIDTH];

@@ -1,0 +1,88 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Split-query indexer scores for wave32, KT=1. The input tiles, product
+// order, four-head sum and visible prefix are those of pf_attn_score.
+// A wave computes two key tiles by two query tiles. Reuse each key and
+// both parts of each query twice. Store one tile per wave with contiguous
+// block indices; its interpretation never depends on WMMA lane layout.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf step;
+    uint64_t iq16;    // [tile][hi, lo][k][query row][16] from pf_iq16
+    uint64_t pooled;  // [block][128]
+    F32Buf score;     // [column][stride]
+    float scale;
+    uint stride;
+    uint cols;
+    uint pad;
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer A16 { float16_t v[]; };
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+shared float tile[8 * 256];
+
+void main() {
+    uint pos = p.step.v[0];
+    uint b0 = gl_WorkGroupID.x * 32u;
+    if (b0 >= (pos + p.cols) / 4u) return;
+    uint wave = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint qt = wave * 2u;
+    A16 K = A16(p.pooled), Q = A16(p.iq16);
+    ACC hi[4], lo[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        hi[j] = ACC(0.0);
+        lo[j] = ACC(0.0);
+    }
+    [[unroll]] for (uint k = 0u; k < 8u; k++) {
+        MA key[2];
+        MB qh[2], ql[2];
+        [[unroll]] for (uint t = 0u; t < 2u; t++)
+            coopMatLoad(key[t], K.v, (b0 + t * 16u) * 128u + k * 16u, 128u,
+                        gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint j = 0u; j < 2u; j++) {
+            uint offset = (qt + j) * 4096u + k * 256u;
+            coopMatLoad(qh[j], Q.v, offset, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(ql[j], Q.v, offset + 2048u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        [[unroll]] for (uint t = 0u; t < 2u; t++) {
+            [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                uint a = t * 2u + j;
+                hi[a] = coopMatMulAdd(key[t], qh[j], hi[a]);
+                lo[a] = coopMatMulAdd(key[t], ql[j], lo[a]);
+            }
+        }
+    }
+
+    [[unroll]] for (uint t = 0u; t < 2u; t++) {
+        uint block = b0 + t * 16u + (lane & 15u);
+        [[unroll]] for (uint j = 0u; j < 2u; j++) {
+            uint a = t * 2u + j;
+            ACC v = hi[a] + lo[a] * (1.0 / 4096.0);
+            coopMatStore(v, tile, wave * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            [[unroll]] for (uint cc = 0u; cc < 2u; cc++) {
+                uint sub = cc * 2u + (lane >> 4u);
+                float sum = 0.0;
+                [[unroll]] for (uint h = 0u; h < 4u; h++) {
+                    uint i = wave * 256u + (sub * 4u + h) * 16u + (lane & 15u);
+                    sum += max(tile[i], 0.0);
+                }
+                sum *= p.scale;
+                uint c = (qt + j) * 4u + sub;
+                if (c < p.cols && block < (pos + c + 1u) / 4u)
+                    p.score.v[c * p.stride + block] = sum > 0.0 ? sum : 0.0;
+            }
+            // All readers of this wave's previous tile have finished.
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+    }
+}

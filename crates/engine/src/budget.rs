@@ -106,6 +106,8 @@ pub struct Cost {
     /// Includes both ring planes, pooled keys and the eight raw indexer keys.
     pub kv: u64,
     pub ring_planes: u64,
+    /// Included in decoder, beyond the logical cache views.
+    pub sweep_tail: u64,
     pub pooled_keys: u64,
     pub slot_bytes: u64,
     pub host_kv: u64,
@@ -237,6 +239,8 @@ impl Runtime {
             slots,
             kv,
             ring_planes: count * attn::AttnCache::host_bytes(hot, q8),
+            sweep_tail: decode::Decoder::sweep_extra(ctx, hot, q8, seqs)
+                .map_err(|e| e.to_string())?,
             pooled_keys: count * u64::from(ctx / 4) * 256,
             slot_bytes,
             host_kv,
@@ -311,23 +315,13 @@ impl Admission {
         {
             crate::decode::Decoder::check_sweep_options()?;
             // price() includes DEVICE_KEEP and charges a shared BAR only once.
-            gpu.sweep_budget(self.need[0] - self.cost.keep.bytes() + self.need[1], true)?;
+            gpu.sweep_budget(self.sweep_growth().map_err(gpu::Error::Missing)?, true)?;
         }
         weights::upload_plan(gpu, model, self.plan, cancelled)
     }
 }
 
 impl Cost {
-    /// Device bytes beyond the weights. BAR shares the heap only with full ReBAR.
-    pub fn device_reserve(&self, shared: bool) -> Result<u64, String> {
-        let local = self.decoder + self.prefill + self.vision_device + self.keep.bytes();
-        local
-            .max(self.reserve)
-            .checked_add(if shared { self.bar } else { 0 })
-            .and_then(|v| v.checked_add(DRIVER_SLACK))
-            .ok_or("device size overflow".into())
-    }
-
     pub(crate) fn price(
         &self,
         p: Plan,
@@ -398,3 +392,4 @@ mod disk;
 pub use disk::DiskPlan;
 mod select;
 pub use select::Plans;
+mod sweep;

@@ -1,6 +1,17 @@
 //! MTP draft steps.
 
 use super::*;
+mod check;
+mod prepare;
+
+/// How far one MTP step runs.
+#[derive(Clone, Copy)]
+pub(super) enum MtpRun {
+    /// Only until the attention cache holds the cell (catch-up of a position nobody drafts from).
+    Cell,
+    /// The whole block and the head; the greedy [`SampleOut`] goes to this address.
+    Draft(u64),
+}
 
 impl<'g> Decoder<'g> {
     /// Records one MTP step (research/01 §9.1) for the token at `tok` (u32 address) with hidden row `h_in`
@@ -235,34 +246,26 @@ impl<'g> Decoder<'g> {
             self.host.sync_gpu += self.gpu.clock() - g;
         }
         let key = (h0, n_catch, depth as u32);
+        let mut borrowed = false;
         if !self.cmd_draft.contains_key(&key) {
-            let mut r: Recorder<'g> = if self.span && !self.timed {
+            // A final depth-zero catch-up precedes the direct step. Reuse
+            // only its empty private buffer, never a cached draft recording.
+            let empty = if depth == 0 && !self.timed && !self.span && self.shadow_active() {
+                self.replica.as_mut().unwrap().direct_empty.take()
+            } else {
+                None
+            };
+            let mut r: Recorder<'g> = if let Some(cmd) = empty {
+                borrowed = true;
+                cmd.rerecord()?
+            } else if let Some(r) = self.recycled_draft()? {
+                r
+            } else if self.span && !self.timed {
                 self.gpu.record_span()?
             } else {
                 self.gpu.record(self.timed)?
             };
-            let slot = |i: u64| st + STEP_MTP_POS + 16 * i;
-            for k in 1..=n_catch as u64 {
-                self.record_mtp_step(
-                    &mut r,
-                    st + STEP_WIN_TOK + 4 * k,
-                    slot(k - 1),
-                    self.win_last.1 + (k - 1) * 8192 * 4,
-                    MtpRun::Cell,
-                );
-            }
-            let (mut t, mut h) = (st + STEP_MTP_TOK, h0);
-            for i in 0..depth.max(1) as u64 {
-                let run = if depth == 0 {
-                    MtpRun::Cell
-                } else {
-                    MtpRun::Draft(st + STEP_MTP_OUT + i * STEP_MTP_OUT_STRIDE)
-                };
-                h = self.record_mtp_step(&mut r, t, slot(n_catch as u64 + i), h, run);
-                // the next draft step reads this step's pick straight from its sampler output
-                t = st + STEP_MTP_OUT + i * STEP_MTP_OUT_STRIDE;
-            }
-            r.barrier_host();
+            self.record_drafts(&mut r, self.win_last.1, h0, n_catch, depth);
             self.cmd_draft.insert(key, r.finish()?);
         }
         let tw = std::time::Instant::now();
@@ -279,9 +282,14 @@ impl<'g> Decoder<'g> {
         }
         self.host.write_s += tw.elapsed().as_secs_f64();
         let t = self.gpu.run(&self.cmd_draft[&key])?;
+        if borrowed {
+            // The fence has completed. Remove the key before resetting.
+            let cmd = self.cmd_draft.remove(&key).unwrap();
+            self.replica.as_mut().unwrap().direct_empty = Some(cmd.rerecord()?.finish()?);
+        }
         self.mtp_pos = pos + 1;
         let tr = std::time::Instant::now();
-        let outs = (0..depth as u64)
+        let outs: Vec<Pick> = (0..depth as u64)
             .map(|i| Pick::from_bytes(&b[(STEP_MTP_OUT + i * STEP_MTP_OUT_STRIDE) as usize..]))
             .collect();
         self.host.readback_s += tr.elapsed().as_secs_f64();
@@ -296,54 +304,5 @@ impl<'g> Decoder<'g> {
         let b = unsafe { self.step.bytes_mut() };
         let o = (STEP_MTP_OUT + i as u64 * STEP_MTP_OUT_STRIDE) as usize;
         SampleOut::from_bytes(&b[o..o + SampleOut::BYTES as usize])
-    }
-
-    /// Debug / test: one MTP step for token `tok` at `pos` with the host-given hidden row `h` (8192).
-    /// Returns the greedy draft, the logits and h_out.
-    pub fn mtp_debug(
-        &mut self,
-        tok: u32,
-        pos: u32,
-        h: &[f32],
-    ) -> Result<(SampleOut, Vec<f32>, Vec<f32>)> {
-        assert_eq!(h.len(), 8192);
-        self.tier_before(tier::MTP, pos, 1)?;
-        if self.cmd_mtp.is_none() {
-            let st = self.step.addr;
-            let mut r = self.gpu.record(false)?;
-            let h_out = self.record_mtp_step(
-                &mut r,
-                st + STEP_MTP_TOK,
-                st + STEP_MTP_POS,
-                st + STEP_MTP_H,
-                MtpRun::Draft(st + STEP_MTP_OUT),
-            );
-            assert_eq!(h_out, self.s.m_res[1]);
-            r.barrier_host();
-            self.cmd_mtp = Some(r.finish()?);
-        }
-        // SAFETY: the GPU is idle between submissions.
-        let b = unsafe { self.step.bytes_mut() };
-        b[STEP_MTP_TOK as usize..][..4].copy_from_slice(&tok.to_le_bytes());
-        b[STEP_MTP_POS as usize..][..4].copy_from_slice(&pos.to_le_bytes());
-        let o = STEP_MTP_H as usize;
-        for (i, v) in h.iter().enumerate() {
-            b[o + 4 * i..o + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        self.gpu.run(self.cmd_mtp.as_ref().unwrap())?;
-        let o = STEP_MTP_OUT as usize;
-        let so = SampleOut::from_bytes(&b[o..o + SampleOut::BYTES as usize]);
-        let mut hb = vec![0u8; 8192 * 4];
-        self.gpu.download(
-            &self.scratch.buffer,
-            self.s.m_res[1] - self.scratch.buffer.addr,
-            &mut hb,
-        )?;
-        let f = |b: &[u8]| -> Vec<f32> {
-            b.chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-                .collect()
-        };
-        Ok((so, self.logits()?, f(&hb)))
     }
 }

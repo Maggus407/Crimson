@@ -9,7 +9,7 @@ CRATES = Path(__file__).resolve().parents[2] / "crates"
 REQUIRED = {"cli", "agent", "routing", "decision", "server", "engine", "gpu"}
 
 
-def verify(lines, policy):
+def verify(lines, policy, *, kv_overlap=False):
     seen = {}
     binaries = set()
     finished = False
@@ -24,6 +24,8 @@ def verify(lines, policy):
             continue
         name = root.name
         expected = ["blocking-wait"] if (name, policy) == ("gpu", "blocking") else []
+        if kv_overlap and name in {"engine", "gpu"}:
+            expected.extend(["kv-overlap", "kv-sweep"])
         if msg["features"] != expected:
             sys.exit(f"unexpected release features for {name}: {msg['features']}")
         seen[name] = expected
@@ -41,4 +43,6 @@ def verify(lines, policy):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wait", choices=["poll", "blocking"], default="poll")
-    print(json.dumps(verify(sys.stdin, parser.parse_args().wait), sort_keys=True))
+    parser.add_argument("--kv-overlap", action="store_true")
+    args = parser.parse_args()
+    print(json.dumps(verify(sys.stdin, args.wait, kv_overlap=args.kv_overlap), sort_keys=True))

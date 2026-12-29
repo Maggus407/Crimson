@@ -6,7 +6,9 @@ use super::*;
 pub(super) const PAGE: u32 = 2048;
 const LAYERS: u32 = 10;
 pub(super) const CELL: u64 = 544;
+mod history;
 mod layout;
+mod overlay;
 
 // The separate replay build lets a loopback client close its socket at a
 // chosen point in a real request. No waiting, injection or forced cancellation.
@@ -29,10 +31,10 @@ impl Decoder<'_> {
         // A request without an explicit page count can fall back at load.
         // Strict requests must pass the same layout checks during planning.
         if let Some((_, pages, bounded)) = layout::configured()?
-            && std::env::var_os("PF_KV_SWEEP_PAGES").is_some()
+            && (std::env::var_os("PF_KV_SWEEP_PAGES").is_some() || overlay::requested())
         {
             layout::check_profile(rt.q8, rt.seqs, rt.vision.is_some())?;
-            Layout::for_mode(rt.ctx, rt.hot, pages, bounded)?;
+            overlay::plan(rt.ctx, rt.hot, pages, bounded)?;
         }
         Ok(())
     }
@@ -87,6 +89,8 @@ pub(in crate::decode) struct Pool {
     #[cfg(feature = "kv-sweep")]
     pub(super) pinned: bool,
     active: Option<Window>,
+    #[cfg(feature = "kv-overlap")]
+    joined: std::cell::Cell<(u64, u64)>,
     compact: bool,
     pub(super) layout: Layout,
 }
@@ -114,28 +118,6 @@ impl Pool {
     fn index_at(&self, i: usize) -> u64 {
         assert!(i < LAYERS as usize);
         self.layout.rings + self.layout.index * i as u64
-    }
-}
-
-impl pair::Local {
-    #[cfg(feature = "kv-sweep")]
-    pub(super) fn new(g: &Gpu, k: u64, v: u64, pin: u32) -> Result<Self> {
-        use crate::pending::Pending;
-        let make = |name, spv, spec: &[u32]| {
-            g.kernel(name, spv, 32, spec)
-                .map(|p| Pending::new(p, |p| g.destroy_kernel(p)))
-        };
-        let prep = make("sweep_prep", kernels::SWEEP_ATTN_PREP, &[1, 0, 0])?;
-        let read = make("sweep_read", kernels::SWEEP_PF_ATTN_INDEPENDENT, &[0, 0])?;
-        let dense = make("sweep_pair", kernels::SWEEP_PF_ATTN_PAIR, &[0, 0])?;
-        Ok(Self {
-            k,
-            v,
-            pin,
-            prep: prep.commit(),
-            read: read.commit(),
-            dense: dense.commit(),
-        })
     }
 }
 
@@ -273,59 +255,9 @@ impl Decoder<'_> {
         Ok(())
     }
 
-    /// A barrier precedes reuse of the shared suffix. Copy each plane in
-    /// one range except when fresh writes cross interleaved prefix pages.
-    pub(super) fn sweep_copy(&self, r: &mut Recorder, ia: usize, pos: u32, load: bool) {
-        let Some(pool) = &self.sweep else { return };
-        let Some(w) = pool.active else { return };
-        let (mut at, end) = if load && pos == w.start {
-            (w.pin, w.start)
-        } else if !load && pos == w.end {
-            (w.start, w.end)
-        } else {
-            return;
-        };
-        if at >= end {
-            return;
-        }
-        #[cfg(feature = "kv-replay")]
-        if !load && ia == 0 {
-            cancel_marker("record_mirror", w);
-        }
-        r.phase(if load { "history_h2d" } else { "append_d2h" });
-        let (mut copied, mut regions) = (0, 0);
-        r.barrier();
-        while at < end {
-            let next = if at < w.pin {
-                end.min((at / PAGE + 1) * PAGE)
-            } else {
-                end
-            };
-            let off = u64::from(w.physical(at, ia as u32)) * CELL;
-            let bytes = u64::from(next - at) * CELL;
-            assert!(off + bytes <= pool.live_plane());
-            for plane in 0..2 {
-                let src = (plane * u64::from(self.ctx) + u64::from(at)) * CELL;
-                let dst = plane * pool.live_plane() + off;
-                let host = &self.hosts[ia];
-                copied += if load {
-                    r.copy_bytes(host, src, &pool.buf, dst, bytes)
-                } else {
-                    r.copy_bytes(&pool.buf, dst, host, src, bytes)
-                };
-                regions += 1;
-            }
-            at = next;
-        }
-        r.barrier();
-        if self.kv_trace() {
-            let kind = if load { "history_h2d" } else { "append_d2h" };
-            eprintln!("kv_region {} {ia} {kind} {copied} {regions}", w.start);
-        }
-    }
-
     /// All batches have fenced. Compact indexers toward lower addresses
-    /// before the first ring write. The last indexer is already in place.
+    /// before the first ring write. A smaller decode ring also requires
+    /// the last indexer to move, before giving the tail to the replica.
     pub(crate) fn sweep_finish(&mut self) -> Result<()> {
         let Some(pool) = &self.sweep else {
             return Ok(());
@@ -334,7 +266,11 @@ impl Decoder<'_> {
         let n = w.end;
         #[cfg(feature = "kv-replay")]
         cancel_marker("handoff", w);
+        // Observe the existing synchronous submissions without adding GPU
+        // timestamps or logging between stages. Wait time includes wake-up.
+        let profile = std::env::var("CRIMSON_EK_HANDOFF").as_deref() == Ok("1");
         let start = std::time::Instant::now();
+        let initial = self.gpu.clock();
         survey::once(self.gpu, self.kv_trace(), "index", n, |r| {
             let mut bytes = 0;
             r.barrier();
@@ -344,25 +280,53 @@ impl Decoder<'_> {
             }
             bytes
         })?;
+        let index = (start.elapsed(), self.gpu.clock());
         self.tier_copy(tier::TRUNK, n.saturating_sub(self.kv_hot), n, false)?;
+        let ring = (start.elapsed(), self.gpu.clock());
+        let mut timing = tier::SlotTiming::default();
         if self.kv_slots != 0 {
-            self.slots_clear(tier::TRUNK)?;
+            self.slots_clear(tier::TRUNK, profile.then_some(&mut timing))?;
         }
+        let slots = (start.elapsed(), self.gpu.clock());
         self.slot_top[tier::TRUNK] = 0;
         self.tier[tier::TRUNK] = tier::Tier::mirrored(n, self.kv_hot);
         self.packed_prefix = 0;
         self.clear_sweep();
         #[cfg(feature = "kv-replay")]
         cancel_marker("complete", w);
-        eprintln!(
-            "sweep handoff positions={n} ns={}",
-            start.elapsed().as_nanos()
-        );
+        let elapsed = start.elapsed();
+        eprintln!("sweep handoff positions={n} ns={}", elapsed.as_nanos());
+        if profile {
+            for (phase, duration, clock) in [
+                ("index", index.0, index.1 - initial),
+                ("ring", ring.0 - index.0, ring.1 - index.1),
+                ("slots", slots.0 - ring.0, slots.1 - ring.1),
+            ] {
+                eprintln!(
+                    "engine: handoff phase={phase} wall_ns={} runs={} submit_ns={:.0} wait_ns={:.0} stamps_ns={:.0}",
+                    duration.as_nanos(),
+                    clock.runs,
+                    clock.submit_s * 1e9,
+                    clock.wait_s * 1e9,
+                    clock.stamps_s * 1e9
+                );
+            }
+            eprintln!(
+                "engine: handoff slot_allocate_ns={} slot_free_ns={} slot_budget_ns={}",
+                timing.allocate_ns, timing.free_ns, timing.budget_ns
+            );
+            eprintln!(
+                "engine: handoff finalize_ns={}",
+                (elapsed - slots.0).as_nanos()
+            );
+        }
         Ok(())
     }
 
     pub(in crate::decode) fn clear_sweep(&mut self) {
         if let Some(pool) = &mut self.sweep {
+            #[cfg(feature = "kv-overlap")]
+            pool.finish_history();
             pool.active = None;
             pool.compact = false;
             if let Some(l) = self

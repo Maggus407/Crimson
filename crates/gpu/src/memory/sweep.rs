@@ -11,6 +11,11 @@ fn reserve(total: u64) -> u64 {
 }
 
 impl Gpu {
+    /// Desktop allowance plus sampling uncertainty, also used for admission.
+    pub fn sweep_reserve(total: u64) -> u64 {
+        reserve(total) + 64 * MIB
+    }
+
     /// Check only future growth. Both the DRM and Vulkan counters include
     /// already resident allocations, so live process bytes are never subtracted.
     pub fn sweep_budget(&self, growth: u64, report: bool) -> Result<()> {
@@ -32,7 +37,7 @@ impl Gpu {
         let free = total
             .saturating_sub(used)
             .min(self.budget(Heap::Device)?.free());
-        let need = growth.saturating_add(keep).saturating_add(64 * MIB);
+        let need = growth.saturating_add(Self::sweep_reserve(total));
         if report {
             eprintln!(
                 "sweep budget total={total} used={used} free={free} reserve={keep} uncertainty={} growth={growth} short={}",

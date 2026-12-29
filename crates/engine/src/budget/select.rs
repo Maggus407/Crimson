@@ -124,3 +124,15 @@ impl Cost {
         Err(last)
     }
 }
+
+impl Cost {
+    /// Device bytes beyond the weights. BAR shares the heap only with full ReBAR.
+    pub fn device_reserve(&self, shared: bool) -> Result<u64, String> {
+        let local = self.decoder + self.prefill + self.vision_device + self.keep.bytes();
+        local
+            .max(self.reserve)
+            .checked_add(if shared { self.bar } else { 0 })
+            .and_then(|v| v.checked_add(DRIVER_SLACK))
+            .ok_or("device size overflow".into())
+    }
+}

@@ -1,0 +1,40 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Indexing cooperative matrices is implementation-dependent. Verify every
+// coordinate used by the register variant with the current device and driver.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform P { U32Buf ok; } p;
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ROW gl_CooperativeMatrixLayoutRowMajor
+
+shared uint ids[128];
+shared float values[256];
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint at = i * 32u + lane;
+        values[at] = float(at);
+        if (at < 128u) ids[at] = packFloat2x16(f16vec2(at * 2u, at * 2u + 1u));
+    }
+    barrier();
+    MA a;
+    MB b;
+    ACC c;
+    coopMatLoad(a, ids, 0u, 8u, ROW);
+    coopMatLoad(b, ids, 0u, 8u, ROW);
+    coopMatLoad(c, values, 0u, 16u, ROW);
+    bool ok = a.length() == 16 && b.length() == 16 && c.length() == 8;
+    [[unroll]] for (int i = 0; i < a.length(); i++)
+        ok = ok && float(a[i]) == float((lane & 15u) * 16u + uint(i));
+    [[unroll]] for (int i = 0; i < b.length(); i++)
+        ok = ok && float(b[i]) == float((lane & 15u) + uint(i) * 16u);
+    [[unroll]] for (int i = 0; i < c.length(); i++)
+        ok = ok && c[i] == float(lane + uint(i) * 32u);
+    p.ok.v[lane] = ok ? 1u : 0u;
+}

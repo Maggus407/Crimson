@@ -155,6 +155,9 @@ impl<'g> Decoder<'g> {
         for b in &self.slotbufs {
             add("K/V slots", b);
         }
+        if let Some(b) = &self.slot_readback {
+            add("slot counters (host)", &b.borrow());
+        }
         add("window scratch", &self.wscratch.buffer);
         if let Some(w) = &self.wide {
             add("wide verification", &w.buf);
@@ -177,6 +180,9 @@ impl<'g> Decoder<'g> {
         }
         for (c, b) in self.seats_rows() {
             add(c, b);
+        }
+        if let Some((_, _, n)) = self.sweep_tail() {
+            rows.push(("K/V sweep tail", Heap::Device, n));
         }
         let e = self.elog_bytes();
         if e > 0 {
