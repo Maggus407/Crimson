@@ -175,10 +175,11 @@ impl<'w> Run<'w> {
         };
         let track = req.think_budget.clone().map(Track::new);
         let n = req.max_tokens;
-        let (checkpoint, disk_cache) = match snapshot::restore_any(shop, &req, &rows) {
-            Ok(status) => status,
-            Err(e) => return Start::fatal(sink, failure(e)),
-        };
+        let (checkpoint, disk_cache) =
+            match snapshot::restore_any(shop, &req, &rows, beside.first().copied()) {
+                Ok(status) => status,
+                Err(e) => return Start::fatal(sink, failure(e)),
+            };
         let inputs = Held::new(Inputs { req, cancel, rows });
         // SAFETY: `inputs` goes into the `Run` below, behind everything that borrows from it
         let inp: &'w Inputs = unsafe { inputs.get() };

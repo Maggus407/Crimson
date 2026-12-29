@@ -811,7 +811,7 @@ fn attn_wide_same_bits() {
     };
     // the context whose block count holds nv blocks
     let ctx_blocks = |nv: u32| {
-        [32768u32, 65536, 131072, 196608, MAXB]
+        [16384u32, 32768, 65536, 131072, 196608, MAXB]
             .into_iter()
             .find(|&b| b >= nv)
             .unwrap()
@@ -844,19 +844,33 @@ fn attn_wide_same_bits() {
     );
     put(&mut st, iq, &bytes(&iqv));
     let positions = [
-        2051u32, 2594, 4100, 20001, 65535, 131068, 131069, 262142, 524287, 524288, 573439, 573440,
+        2051u32, 2594, 4100, 20001, 65024, 65531, 65532, 65533, 65535, 128000, 131067, 131068,
+        131069, 249978, 250000, 262138, 262139, 262140, 262142, 524287, 524288, 573439, 573440,
         655356, 786428, 917500, 999996, 1_048_572,
     ];
     let (mut cases, mut worst) = (0, 0f64);
-    for &pos in &positions {
-        let blocks = ctx_blocks((pos + C as u32) / 4);
+    let ordinary = positions.iter().copied().map(|pos| (pos, false));
+    // Give the reference the entire stride. For the shortened 256K scan,
+    // verify every value and check that all trailing sentinels survive.
+    let extra = [
+        2051, 8192, 65024, 104445, 104446, 104448, 106495, 106496, 127993, 128000, 131065, 131066,
+        131067, 131068,
+    ];
+    let partial = extra.into_iter().map(|pos| (pos, true));
+    for (pos, reduced) in ordinary.chain(partial) {
+        let blocks = if reduced {
+            65536
+        } else {
+            ctx_blocks((pos + C as u32) / 4)
+        };
         put(&mut st, step, &pos.to_le_bytes());
         for cols in 1..=C as u32 {
             let run = |ak: &AttnKernels, win: bool| {
                 let mut rec = g.record(false).unwrap();
                 rec.fill(&ar.buffer, score - base, C * MAXB as u64 * 4, 0xFFFF_FFFF);
                 rec.barrier();
-                ak.record_score(&mut rec, step, iq, pooled, score, blocks, cols, win);
+                let scan = if reduced && win { 32768 } else { blocks };
+                ak.record_score_grid(&mut rec, step, iq, pooled, score, blocks, scan, cols, win);
                 rec.barrier_host();
                 g.run(&rec.finish().unwrap()).unwrap();
                 read(score, C as usize * blocks as usize)
@@ -896,7 +910,7 @@ fn attn_wide_same_bits() {
     }
     println!(
         "score: {cases} cases ({} positions up to 1,048,572 × 1–4 columns): attn_score_win = attn_score bit for bit; worst rel-L2 vs f64 {worst:.1e}",
-        positions.len()
+        positions.len() + extra.len()
     );
 
     #[cfg(feature = "kernel-tuning")]
@@ -1094,7 +1108,8 @@ fn attn_wide_same_bits() {
         // top-k: the scores of column c at c · stride
         for nv in [4096u32, 16384, 32767, 65536, 131072, 262143] {
             let pos = 4 * nv - 1;
-            let stride = ctx_blocks(nv + 1);
+            // The dedicated wide top-k benchmark requires a full 32K slice.
+            let stride = ctx_blocks(nv + 1).max(32768);
             put(&mut st, step, &pos.to_le_bytes());
             put(&mut st, score, &bytes(&sc[..C as usize * stride as usize]));
             for wide in [false, true] {

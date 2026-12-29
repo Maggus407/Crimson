@@ -5,8 +5,7 @@ mod disk;
 mod reservations;
 mod snapshot;
 pub use disk::{Stored, identity};
-pub(super) use reservations::checkpoint_ahead;
-use reservations::replaced;
+pub(super) use reservations::{checkpoint, checkpoint_ahead, prompt_checkpoint};
 
 /// What the decoder still holds from the last requests (TODO 7.0 / 7.6): give the same one to every
 /// [`generate_in`] call on a decoder and a request whose prompt starts like an earlier one only decodes
@@ -51,6 +50,8 @@ pub struct Session {
     pub(super) marks: Marks,
     /// State before a parked conversation was settled for final disk export.
     pub(super) disk_end: Option<(usize, bool, bool)>,
+    /// One-shot routing preference after an authenticated disk import.
+    pub(super) disk_ready: bool,
     /// Incoming request metadata is independent of the seat chosen during routing.
     pub(super) next: header::Incoming,
     /// The suffix index of the last prompt (TODO DC11), for the next request to extend.
@@ -68,6 +69,9 @@ pub struct Session {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Marks {
     pub(super) lease: Option<swarm::Lease>,
+    /// Last request on this conversation. Parking also ticks the shelf's
+    /// clock and must not make an older history newer than its replacement.
+    pub(super) last_request: u64,
     /// Ends of the last two distinct prompts.
     pins: Vec<usize>,
     /// System and tool boundaries in that conversation.
@@ -167,6 +171,7 @@ impl Session {
     /// The old sequence has supplied its prefix. Keep only the history the new
     /// request actually shares. Explicit incoming boundaries supersede inherited ones.
     pub(super) fn begin_prompt(&mut self, start: usize, next: header::Incoming) {
+        self.marks.last_request = self.used;
         self.seq.clear();
         self.fed = 0;
         self.np = 0;
@@ -192,6 +197,7 @@ impl Session {
     /// Forgets the live sequence and its checkpoint protection.
     pub fn clear(&mut self) {
         self.disk_end = None;
+        self.disk_ready = false;
         self.next = header::Incoming::default();
         self.begin_prompt(0, header::Incoming::default());
         self.marks = Marks::default();
@@ -354,23 +360,6 @@ impl Session {
     pub fn parked_host_bytes(&self) -> u64 {
         self.shelf.iter().map(|s| s.p.host_bytes()).sum()
     }
-}
-
-/// [`Decoder::checkpoint`] with the bookkeeping; a checkpoint that finds no host memory is skipped.
-/// When the slots are full, the checkpoint whose loss joins the two smallest neighbouring gaps makes
-/// room — but never one in `keep` (the end of this request's prompt, the most likely place for the next
-/// request to resume, and since DC9 the ends of the two prompts before and the end of the system
-/// message) and never the newest.
-pub(super) fn checkpoint(
-    dec: &mut Decoder,
-    st: &mut Stats,
-    len: usize,
-    mtp_tok: Option<u32>,
-    keep: &[usize],
-) -> Result<()> {
-    let replace = replaced(dec, len, keep);
-    allow_host_refusal(take_checkpoint(dec, st, len, mtp_tok, replace))?;
-    Ok(())
 }
 
 fn take_checkpoint(

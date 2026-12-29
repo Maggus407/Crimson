@@ -1,39 +1,17 @@
 """Verify and compare two private C102 cold-start runs. No server, model or GPU access."""
 import argparse
-import hashlib
 import json
 import math
 import re
 from pathlib import Path
 
+from xtx_evidence import FILES, MIB, require, usage, verify_files
 
-MIB = 1 << 20
 TIMES = ("prompt_ms", "predicted_ms", "ttft_ms", "total_ms", "elapsed_ms")
 PROFILE = dict(kv="q8", seqs=1, spec=2, chunk=2048, batch=8192, xtx_prefill=True, fits=True)
 ENGINE = dict(kv="q8_0", seqs=1, spec_depth=2, prefill_format="f16", xtx_prefill=True,
               suffix=[None, 8, 6], margins=[0.5, 1.0])
 COUNTS = ("rounds", "predicted_n", "draft_n", "draft_n_accepted", "draft_n_short_miss")
-FILES = {"manifest.json", "server.log", "models.json", "plan.json", "usage.jsonl",
-         "kernel.log", "tokens.jsonl", "rounds.jsonl", "pilot.jsonl"}
-
-
-def require(ok, why):
-    if not ok:
-        raise ValueError(why)
-
-
-def verify_files(root, files=FILES):
-    require(not (root / "failure.json").exists(), "failed worker")
-    seal = json.loads((root / "success.json").read_text())
-    hashes = seal["hashes"]
-    require(files <= hashes.keys(), "missing evidence")
-    for name, expected in hashes.items():
-        path = root / name
-        require(Path(name).name == name and not path.is_symlink(), "invalid evidence name")
-        with path.open("rb") as f:
-            require(hashlib.file_digest(f, "sha256").hexdigest() == expected, "changed " + name)
-    require(not (root / "kernel.log").read_text().strip(), "kernel log is not empty")
-    return seal["swapout"]
 
 
 def directory(log, env, plan):
@@ -85,6 +63,9 @@ def overlay(log, env, plan):
     ring, index = hot * 1088, ctx * 64 + 2048
     require(b["host_kv"] == 11 * ctx * 1088 and b["kv"] == 11 * (ring + index), "complete KV")
     owner, start = 10 * (width * 1088 + index), 10 * (ring + index)
+    if env.get("CRIMSON_XTX_CODE") == "1":
+        require(filled and shape == (1048576, 16384, 512), "code layout")
+        owner += 96 * 1703936
     capacity = owner - start
     require(b["sweep_tail"] == capacity and capacity >= index, "tail size")
     required = b["kv"] + b["slot_bytes"] + capacity
@@ -161,10 +142,20 @@ def checks(m, plan, engine, log):
     if batch == 16384:
         require(not h and ctx in (65536, 131072) and "XTX prefill enabled (2048/16384" in log,
                 "unexpected wide batch")
-    require(all(plan.get(k) == v for k, v in dict(PROFILE, batch=batch).items()), "plan")
+    code = env.get("CRIMSON_XTX_CODE") == "1"
+    require(plan.get("xtx_code", False) == engine.get("xtx_code", False) == code, "code profile")
+    if code:
+        require(ctx == 1048576 and batch == 8192 and env.get("CRIMSON_EK") == "adaptive"
+                and env.get("CRIMSON_EK_BUDGET") == env.get("PF_C102_OVERLAY") == "1"
+                and env.get("CRIMSON_EK_TAIL") == env.get("CRIMSON_EK_DIRECTORY") == "1",
+                "code settings")
+        require("Q8 sparse decode s256x4 enabled" in log, "code sparse attention")
+    profile = dict(PROFILE, batch=batch, spec=3 if code else 2)
+    actual = dict(ENGINE, spec_depth=3, margins=[0.5, 1.0, 2.0]) if code else ENGINE
+    require(all(plan.get(k) == v for k, v in profile.items()), "plan")
     require(engine["prefill_batch_tokens"] == batch and engine["prefill_chunk_tokens"] == 2048,
             "actual batch geometry")
-    require(all(engine.get(k) == v for k, v in ENGINE.items()), "server metadata")
+    require(all(engine.get(k) == v for k, v in actual.items()), "server metadata")
     require(engine["ctx"] == plan["ctx"] == ctx and engine["kv_hot"] == plan["hot"]
             and plan["layers"] == list(range(h)) and engine["host_expert_layers"] == h,
             "inconsistent placement")
@@ -177,6 +168,7 @@ def checks(m, plan, engine, log):
     require("released all tracked buffers" in log and "incomplete" not in log, "shutdown")
     directory(log, env, plan)
     for flag, msg in [
+        ("CRIMSON_XTX_CODE", "XTX four-lane decode scorer ready"),
         ("PF_XTX_ATTN", "XTX compact attention"),
         ("PF_C102_SCORE", "XTX split indexer enabled"),
         ("PF_XTX_DENSE", "XTX dense grids enabled"),
@@ -214,7 +206,7 @@ def checks(m, plan, engine, log):
     require((env.get("CRIMSON_RECORD_POOL") == "ready") ==
             ("prepared verify windows=4 commit=1" in log), "verify preparation")
     require((env.get("CRIMSON_DRAFT_POOL") == "ready") ==
-            ("prepared drafts=12 " in log), "draft preparation")
+            (f"prepared drafts={16 if code else 12} " in log), "draft preparation")
     recycled = re.findall(r"prefill command reuses=\[(\d+), (\d+), (\d+), (\d+)\]", log)
     require(len(recycled) == int(env.get("CRIMSON_PREFILL_POOL") == "1"), "prefill pool")
     if recycled:
@@ -274,31 +266,6 @@ def joined(log, env, *, completed=None):
             expected.append((layers, byte_count))
     require(expected and measured == expected, "parallel history copy count")
     return sum(size for _, size in measured)
-
-
-def usage(m, plan, samples, first_ns, swapout):
-    snap = plan["snapshot"]
-    device, bar = snap["device"], snap["bar"]
-    capacity = device["size"] + (bar["size"] if bar["index"] != device["index"] else 0)
-    # The driver's rounded heap sum can exceed usable DRM VRAM.
-    # Older resident traces omit DRM size. Exclude the entire separate
-    # BAR in that case, reporting only a lower bound for this XTX.
-    total = m.get("vram_bytes", device["size"])
-    require(device["size"] <= total <= capacity, "board size")
-    keep = max(m.get("reserve", 256 * MIB), plan["buffers"]["device_keep"])
-    free = total - max(int(t["mem_info_vram_used"]) for t in samples)
-    require(free >= keep and len({t["resets"] for t in samples}) == 1, "VRAM or reset")
-    require(all(not t["swap"] and t["available"] >= 24 << 30 and
-                t["power_dpm_force_performance_level"] == "auto" for t in samples),
-            "swap, RAM or clock")
-    before = [t for t in samples if t["unix_ns"] <= first_ns]
-    require(before and len(before) < len(samples), "missing measurement samples")
-    during = samples[-1]["swap_out"] - before[-1]["swap_out"]
-    require(0 <= during <= swapout, "inconsistent swap counters")
-    return dict(min_free_mib=round(free / MIB, 1), lower_bound="vram_bytes" not in m,
-                keep_mib=keep // MIB,
-                peak_c=max(int(t["temp2_input"]) for t in samples) / 1000,
-                system_swap_kib=swapout // 1024, measured_swap_kib=during // 1024)
 
 
 def read(root):

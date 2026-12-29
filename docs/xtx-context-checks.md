@@ -1,6 +1,6 @@
 # Guarded long-context checks on the RX 7900 XTX
 
-The [0.4.0 XTX profiles](c102.md) use a different memory layout and
+The [XTX profiles](c102.md) use a different memory layout and
 automatic host expert placement. The guarded checks below retain the
 original profiles for comparison.
 

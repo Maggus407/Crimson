@@ -255,3 +255,34 @@ fn discarded_preparation_keeps_no_session_state() {
     assert_eq!(fresh.tokens(), [5; 64]);
     assert_eq!(seq.unwrap(), [5; 64]);
 }
+
+#[test]
+fn long_answer_checks_the_same_range_and_keeps_real_copies() {
+    let source: Vec<u32> = (0..23).collect();
+    for len in 8..=18 {
+        let mut a = SuffixIndex::over(source.clone());
+        a.mark();
+        a.feed(&[100]);
+        a.feed(&source[..len]);
+        let p = a.propose(3).unwrap();
+        assert_eq!(p.k, KMAX);
+        assert_eq!(p.tokens, &source[len..len + 3]);
+        assert_eq!(a.confirm_answer_match(p.k), len >= 2 * KMAX);
+        assert_eq!(a.propose(3), Some(p));
+        a.rollback();
+        assert_eq!(a.tokens(), source);
+        assert!(a.propose(3).is_none());
+    }
+}
+
+#[test]
+fn long_answer_does_not_mix_a_newer_short_match_with_an_old_copy() {
+    let mut ids: Vec<u32> = (0..19).collect();
+    ids.extend(8..16);
+    ids.extend([100, 101, 102]);
+    ids.extend(0..16);
+    let mut a = SuffixIndex::over(ids);
+    let p = a.propose(3).unwrap();
+    assert_eq!(p.tokens, [100, 101, 102]);
+    assert!(!a.confirm_answer_match(p.k));
+}

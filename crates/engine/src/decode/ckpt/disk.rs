@@ -36,11 +36,13 @@ impl Decoder<'_> {
             .collect()
     }
 
-    /// Size of `points` checkpoints and the cells below `len`; `None` = not a length this decoder
-    /// can hold, or more than one resident sequence.
+    /// One conversation's checkpoints and cells. Transfers use the active
+    /// seat's planes, even when two seats share the decoder.
     pub fn disk_bytes(&self, len: u32, points: usize) -> Option<u64> {
         if self.sweeping()
-            || self.seq_count() != 1
+            || self.seq_count() > 2
+            || self.pair.is_some()
+            || self.split.is_some()
             || !(8..self.ctx).contains(&len)
             || !(1..=DISK_POINTS).contains(&points)
         {
@@ -92,7 +94,9 @@ impl Decoder<'_> {
         {
             return Ok(false);
         }
-        let staging = disk_budget(self.disk_room()?, points.len(), false).staging;
+        let room = self.disk_room()?;
+        let room = self.fixed_stage.as_ref().map_or(room, |b| room.min(b.size));
+        let staging = disk_budget(room, points.len(), false).staging;
         let Some(mut buf) = self.disk_stage(staging)? else {
             return Ok(false);
         };
@@ -121,7 +125,7 @@ impl Decoder<'_> {
             Ok(true)
         };
         let result = run();
-        self.free_cache(buf);
+        self.disk_return(buf);
         result
     }
 
@@ -145,6 +149,7 @@ impl Decoder<'_> {
             return Ok(DiskImport::Corrupt);
         }
         let desired = points.partition_point(|p| *p <= target);
+        let desired = desired.min(budget::import_points(&self.host_cache, self.seq_count()));
         let budget = disk_budget(self.disk_room()?, desired, true);
         let lens = keep_points(points, target, budget.points);
         let Some(mut buf) = self.disk_stage(budget.staging)? else {
@@ -192,7 +197,7 @@ impl Decoder<'_> {
                 slots: lens.len(),
             })
         })();
-        self.free_cache(buf);
+        self.disk_return(buf);
         if matches!(result, Ok(DiskImport::Hit { .. })) {
             self.slots = reserved;
             if self.kv_hot < self.ctx {
@@ -201,7 +206,11 @@ impl Decoder<'_> {
             self.restore(target)?;
         } else {
             for s in reserved {
-                self.free_cache(s.buf);
+                if self.prompt_only {
+                    self.slot_free.push(s.buf);
+                } else {
+                    self.free_cache(s.buf);
+                }
             }
             if result.as_ref().is_ok_and(|r| *r == DiskImport::Corrupt) {
                 if self.kv_hot < self.ctx {

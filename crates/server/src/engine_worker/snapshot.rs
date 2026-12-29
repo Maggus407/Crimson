@@ -151,12 +151,13 @@ pub(super) fn restore_any(
     shop: &mut Shop<'_, '_, '_>,
     req: &GenRequest,
     rows: &[crate::tower::Rows],
+    beside: Option<&engine::spec::Gen<'_>>,
 ) -> gpu::Result<(Option<Value>, Option<Value>)> {
     #[cfg(all(feature = "disk-validation", target_os = "linux"))]
     if crate::worker::capture_logits(req) {
         super::run::validation::before(shop)?;
     }
-    let disk = super::disk::restore(shop, req, rows)?;
+    let disk = super::disk::restore(shop, req, rows, beside)?;
     Ok((restore(shop, req)?, disk))
 }
 

@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod xtx;
+use xtx::Tile;
+
 /// Push block of `inc/hc_down.glsl`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -69,16 +72,17 @@ pub struct Combine {
 /// part B: partial sums + activation + up mat-vec + mix + residual write (`hc_up_*`).
 /// With `cols` > 1 (verify window, TODO 6.3) every per-token buffer — residuals, sublayer output, inject
 /// logits, mixed, and the scratch `part` / `fin` — holds `cols` copies back to back; the weights are read
-/// once and each column gets the single-column arithmetic bit for bit.
+/// once per tile and each column gets the single-column arithmetic bit for bit.
 pub struct HcFused {
+    daily: bool,
     /// Pipelines, created on first use.
     kernels: std::cell::RefCell<Vec<(FusedKey, Kernel)>>,
     /// Kernel variant and shape of the Q8_0 part A / Q6_K part B ([`HcShape::from_env`]).
     pub shape: HcShape,
 }
 
-/// Pipeline key of the fused mixer: (part A?, weight type, columns, shape).
-type FusedKey = (bool, GgmlType, u32, HcShape);
+/// Aligned and unaligned calls of the same shape can use different pipelines.
+type FusedKey = (bool, GgmlType, u32, HcShape, Option<Tile>);
 
 /// Which form of `hc_down_q8_0` / `hc_up_q6_k` runs, and its rows per workgroup (TODO K5). Both forms give
 /// the same bits (`--test hc hc_xp_same_bits`); only the time differs.
@@ -150,28 +154,44 @@ const DOWN_SLICES: u32 = 16;
 
 impl HcFused {
     pub fn new(gpu: &Gpu) -> Result<HcFused> {
+        let daily = crate::decode::Decoder::daily_kernels(&gpu.name);
         let hf = HcFused {
+            daily,
             kernels: std::cell::RefCell::new(Vec::new()),
             shape: HcShape::from_env(),
         };
         // the single-column pipelines of every type up front (the decode step uses them all)
         for ty in [GgmlType::Q8_0, GgmlType::Q5_K] {
-            hf.kernel(gpu, true, ty, 1)?;
+            hf.kernel(gpu, true, ty, 1, None)?;
         }
         for ty in [GgmlType::Q6_K, GgmlType::Q8_0, GgmlType::Q5_K] {
-            hf.kernel(gpu, false, ty, 1)?;
+            hf.kernel(gpu, false, ty, 1, None)?;
+        }
+        if hf.daily {
+            eprintln!("engine: XTX daily mixer tiles enabled");
         }
         Ok(hf)
     }
 
     /// Index of the pipeline for part A / B, weight type and column count (created on first use).
-    fn kernel(&self, gpu: &Gpu, a: bool, ty: GgmlType, cols: u32) -> Result<usize> {
+    fn kernel(
+        &self,
+        gpu: &Gpu,
+        a: bool,
+        ty: GgmlType,
+        cols: u32,
+        tile: Option<Tile>,
+    ) -> Result<usize> {
         assert!((1..=4).contains(&cols), "1..=4 columns");
         let sh = self.shape;
-        let key = (a, ty, cols, sh);
+        let key = (a, ty, cols, sh, tile);
         let mut ks = self.kernels.borrow_mut();
         if let Some(i) = ks.iter().position(|e| e.0 == key) {
             return Ok(i);
+        }
+        if let Some(t) = tile {
+            ks.push((key, t.kernel(gpu, cols)?));
+            return Ok(ks.len() - 1);
         }
         let (name, spv, k): (&'static str, &[u8], u64) = match (a, ty) {
             (true, GgmlType::Q8_0) if sh.xp => ("xp_hc_down_q8_0", kernels::XP_HC_DOWN_Q8_0, 512),
@@ -278,34 +298,35 @@ impl HcFused {
         cols: u32,
     ) {
         let ty = if a { w.down_ty } else { w.up_ty };
+        let addresses = if a {
+            res_in | w.norm | comb.map_or(0, |c| c.out)
+        } else {
+            s.fin
+        };
+        let tile = if self.daily {
+            Tile::select(self.shape, a, ty, addresses)
+        } else {
+            None
+        };
         let idx = self
-            .kernel(r.gpu(), a, ty, cols)
+            .kernel(r.gpu(), a, ty, cols, tile)
             .expect("fused mixer pipeline");
         let ks = self.kernels.borrow();
         let kern = &ks[idx].1;
         let (outv, inj) = comb.map_or((0, 0), |c| (c.out, c.inj));
         let rows = 256 + w.n_inj;
+        let grid = match (tile, a, ty) {
+            (Some(tile), _, _) => tile.grid(rows, cols),
+            (_, true, GgmlType::Q8_0) if self.shape.xp => [self.shape.down_g, 1, 1],
+            (_, true, GgmlType::Q8_0) => [rows.div_ceil(self.shape.down_rpg), 1, 1],
+            (_, true, _) => [rows.div_ceil(256 / down_lpr(ty)), DOWN_SLICES, 1],
+            (_, false, GgmlType::Q6_K) => [2048 / 16, 1, 1],
+            (_, false, _) => [2048 / UP_POS, 1, 1],
+        };
         if a {
-            let lpr = down_lpr(w.down_ty);
             r.dispatch(
                 kern,
-                [
-                    if w.down_ty == GgmlType::Q8_0 {
-                        if self.shape.xp {
-                            self.shape.down_g
-                        } else {
-                            rows.div_ceil(self.shape.down_rpg)
-                        }
-                    } else {
-                        rows.div_ceil(256 / lpr)
-                    },
-                    if w.down_ty == GgmlType::Q8_0 {
-                        1
-                    } else {
-                        DOWN_SLICES
-                    },
-                    1,
-                ],
+                grid,
                 &DownArgs {
                     res: res_in,
                     outv,
@@ -326,16 +347,7 @@ impl HcFused {
         assert!(res_out != res_in && (comb.is_none() || inj_out != inj));
         r.dispatch(
             kern,
-            // hc_up_q6_k.comp takes 16 positions per workgroup, inc/hc_up.glsl UP_POS
-            [
-                2048 / if w.up_ty == GgmlType::Q6_K {
-                    16
-                } else {
-                    UP_POS
-                },
-                1,
-                1,
-            ],
+            grid,
             &UpArgs {
                 fin: s.fin,
                 w: w.up,

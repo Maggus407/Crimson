@@ -26,6 +26,29 @@ class PairedXtx(unittest.TestCase):
         with self.assertRaises(ValueError):
             x.directory(good, {}, plan)
 
+    def test_code_tail_charged_once_after_the_existing_indexer(self):
+        plan = dict(ctx=1048576, hot=16384, layers=list(range(6)),
+                    buffers=dict(sweep_tail=1132855296, decoder_including_kv=2349461504,
+                                 kv=934303744, host_kv=12549357568, slot_bytes=109669120,
+                                 slots_per_cache=2048))
+        env = dict(PF_KV_SWEEP_PAGES="512", PF_C102_OVERLAY="1", CRIMSON_XTX_CODE="1",
+                   CRIMSON_EK_TAIL="1", CRIMSON_EK_DIRECTORY="1", CRIMSON_EK="adaptive")
+        log = ("sweep layout requested_pages=512 effective_pages=512 pool_bytes=1140850688 "
+               "owner=1982222336 k=0..570425344 v=570425344..1140850688 "
+               "indexer=1147535360 ring=16384 copy=queue-eligible\n"
+               "engine: KV tail start=849367040 capacity=1132855296 "
+               "groups=664 payload=1131413504\n")
+        self.assertEqual(x.overlay(log, env, plan), 664)
+        for bad in [dict(env, CRIMSON_XTX_CODE="0"), dict(env, CRIMSON_EK_TAIL="0")]:
+            with self.assertRaises(ValueError):
+                x.overlay(log, bad, plan)
+        for bad in [log.replace("664", "568"), log.replace("1982222336", "1818644480")]:
+            with self.assertRaises(ValueError):
+                x.overlay(bad, env, plan)
+        plan["buffers"]["sweep_tail"] -= 96 * 1703936
+        with self.assertRaises(ValueError):
+            x.overlay(log, env, plan)
+
     def test_tail_control_and_overflow(self):
         plan = dict(ctx=524288, hot=32768, layers=list(range(4)),
                     buffers=dict(sweep_tail=311951360, decoder_including_kv=1450000000,

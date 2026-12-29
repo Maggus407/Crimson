@@ -1,4 +1,4 @@
-"""Print or check C102's four local XTX profiles offline. Never launch the server.
+"""Print or check C102's local XTX profiles offline. Never launch the server.
 
 The model, port, log destinations, guard and live budget checks belong to
 the test runner. Use check_xtx.py separately for run integrity and parity.
@@ -9,18 +9,35 @@ import shlex
 from pathlib import Path
 
 CONTEXTS = (65536, 131072, 524288, 1048576)
+DAILY = (65536, 131072, 262144)
 
 
-def profile(ctx, reference=False):
+def profile(ctx, reference=False, *, code=False, daily=False, mmproj=None):
     """Match the measured command, except for run-specific arguments."""
-    if ctx not in CONTEXTS:
+    if daily:
+        if ctx not in DAILY or code or reference:
+            raise ValueError("--daily needs 65536, 131072 or 262144 and excludes --code and --reference")
+    elif ctx == 262144:
+        raise ValueError("use --daily for 262144")
+    elif ctx not in CONTEXTS:
         raise ValueError("unmeasured capacity")
+    if mmproj is not None and (not daily or not mmproj or mmproj.startswith("-")
+                               or any(c in mmproj for c in "\0\r\n")):
+        raise ValueError("--mmproj needs --daily and a projector path")
     long = ctx >= 524288
     large = ctx == 1048576
+    if code and (reference or not large):
+        raise ValueError("--code requires --ctx 1048576 and excludes --reference")
     args = ["--offline", "--device", "7900 XTX", "--ctx", str(ctx)]
     if long:
         args.append("--experimental-context")
-    args.extend(["--kv", "q8", "--seqs", "1", "--spec", "2"])
+    args.extend(["--kv", "q8", "--seqs", "1"])
+    if daily:
+        # Keep the automatic draft policy and the projector's allocation priority.
+        if mmproj is not None:
+            args.extend(["--mmproj", mmproj])
+    else:
+        args.extend(["--spec", "3" if code else "2"])
     env = dict(PF_XTX_PREFILL="1", PF_BATCH_TOK="8192", PF_MAX_TOK="2048")
     if not reference:
         env.update(PF_XTX_ATTN="1", PF_XTX_KV="1", PF_C102_SCORE="1",
@@ -47,6 +64,11 @@ def profile(ctx, reference=False):
             env.update(KV_SLOTS="2048", PF_KV_BOUNDED_TRACE="1")
     else:
         args.append("--preload")
+    if daily:
+        env.update(CRIMSON_XTX_DAILY="1", ATTN_SCORE_WIN="1")
+    if code:
+        env["CRIMSON_XTX_CODE"] = "1"
+        args.extend(["--margins", "0.5,1,2"])
     args.extend(["--host", "127.0.0.1"])
     if long:
         args.append("--preload")
@@ -96,13 +118,19 @@ def command(measured, mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ctx", type=int, required=True, choices=CONTEXTS)
+    parser.add_argument("--ctx", type=int, required=True, choices=sorted(set(CONTEXTS + DAILY)))
     parser.add_argument("--command", choices=["plan", "serve"],
                         help="print a shell command for the extracted XTX bundle")
+    parser.add_argument("--daily", action="store_true", help="use automatic solo decoding at 64K, 128K or 256K")
+    parser.add_argument("--mmproj", metavar="PATH", help="include a projector path with --daily")
+    parser.add_argument("--code", action="store_true", help="opt into the 1M XTX coding profile")
     parser.add_argument("--reference", action="store_true", help="use the original C102 baseline")
     parser.add_argument("runs", type=Path, nargs="*", help="optional recorded run directories")
     args = parser.parse_args()
-    measured = profile(args.ctx, args.reference)
+    try:
+        measured = profile(args.ctx, args.reference, code=args.code, daily=args.daily, mmproj=args.mmproj)
+    except ValueError as exc:
+        parser.error(str(exc))
     for folder in args.runs:
         check_manifest(json.loads((folder / "manifest.json").read_text()), measured)
     if args.command:

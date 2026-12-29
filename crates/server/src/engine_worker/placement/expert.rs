@@ -74,6 +74,17 @@ pub(super) fn choose(
         get("PF_KV_SWEEP").as_deref(),
         get("PF_KV_SWEEP_PAGES").as_deref(),
     )?;
+    let depth_ok = if Decoder::xtx_code() {
+        opt.code_layout()
+            && (r.ctx, r.hot) == (opt.ctx, opt.hot)
+            && slots == 2048
+            && directory
+            && supplement
+            && overlay
+            && mode.as_deref() == Some("adaptive")
+    } else {
+        opt.depth.drafts() == 2
+    };
     if !Decoder::xtx_expert_budget_for(name, r.chunk, batch)
         || opt.disk_requested
         || !opt.placement.fixed_hot
@@ -82,7 +93,7 @@ pub(super) fn choose(
         || r.vision.is_some()
         || !r.q8
         || r.seqs != 1
-        || opt.depth.drafts() != 2
+        || !depth_ok
         || get("PF_KV_BUDGET").as_deref() != Some("1")
         || (supplement && !(overlay && directory))
         || !(mode.as_deref() == Some("adaptive")

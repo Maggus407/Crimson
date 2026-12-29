@@ -22,6 +22,7 @@ fn only_a_complete_load_commits_the_automatic_count() {
     let mut placement = Placement::default();
     placement.configure(true, None, None, None).unwrap();
     let setup = |count| Setup {
+        mirror: None,
         hot: 0,
         chunk: Some(1024),
         batch: Some(1024),

@@ -1,5 +1,6 @@
 use super::*;
 mod faults;
+mod pair;
 #[test]
 fn stored_reach_and_replacement() {
     let s = Stored {

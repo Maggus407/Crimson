@@ -46,6 +46,9 @@ impl Folder {
             "PF_MAX_TOK",
             "PF_BATCH_TOK",
             "PF_XTX_PREFILL",
+            "PF_KV_SWEEP",
+            "PF_KV_SWEEP_PAGES",
+            "PF_C102_OVERLAY",
             "PF_PLE_READAHEAD",
             "KV_HOT",
             "KV_SLOTS",
@@ -354,6 +357,73 @@ fn routed_batch_respects_heap_ring_format_and_chunk_limits() {
     }
     for bad in ["", "-1", "1", "2048", "8193", "4294967296"] {
         assert!(error(dir.server().env("PF_BATCH_TOK", bad)).contains("PF_BATCH_TOK"));
+    }
+}
+
+#[test]
+fn tight_host_heap_admits_prompt_checkpoints_only_for_a_complete_set() {
+    let Some(source) = locate::model().and_then(|p| std::path::absolute(p).ok()) else {
+        return;
+    };
+    let dir = Folder::new("mirror-plan");
+    dir.pair("model", &source);
+    let mib = 1u64 << 20;
+    let heap = dir.0.join("heap.json");
+    let plan = |ctx: &str, slots: &str, host: u64, ram: u64| {
+        let local = serde_json::json!({"index":0,"size":24576*mib,"budget":24576*mib,"usage":0});
+        let snapshot = serde_json::json!({
+            "name":"AMD Radeon RX 7900 XTX (RADV NAVI31)",
+            "device":local, "bar":local, "ram":ram*mib,
+            "host":{"index":1,"size":host*mib,"budget":host*mib,"usage":0}
+        });
+        fs::write(&heap, snapshot.to_string()).unwrap();
+        let mut cmd = dir.command();
+        cmd.args(["--offline", "--print-plan", "--heap-snapshot"])
+            .arg(&heap)
+            .args([
+                "--ctx",
+                ctx,
+                "--seqs",
+                slots,
+                "--kv",
+                "q8",
+                "--kv-hot",
+                "65536",
+                "--experimental-context",
+                "--host-cache-budget",
+                "13",
+                "--park",
+                "0",
+            ]);
+        if ctx == "1048576" {
+            cmd.args(["--confirm-context", ctx]);
+        }
+        cmd
+    };
+    for (ctx, slots) in [("524288", "2"), ("1048576", "1")] {
+        let tight = config(&mut plan(ctx, slots, 15950, 30720));
+        let b = &tight["buffers"];
+        assert_eq!(b["fixed_mirror"], true);
+        assert_eq!(b["host_kv"], 11968 * mib);
+        let n = slots.parse::<usize>().unwrap();
+        let points = engine::decode::checkpoint_capacity(n) / engine::decode::CKPT_SLOTS as u64;
+        assert_eq!(b["prompt_checkpoints"], n);
+        assert_eq!(b["cache_target"], 11968 * mib + points);
+        assert_eq!(b["system_keep"], 4096 * mib);
+        assert_eq!(b["host_heap_keep"], 2048 * mib);
+        assert_eq!(b["checkpoints"], points);
+        assert_eq!(b["park_target"], 0);
+        assert_eq!(tight["need"]["host"], 14016 * mib + points);
+        let bare = config(&mut plan(ctx, slots, 14016, 30720));
+        assert_eq!(bare["need"]["host"], 14016 * mib);
+        assert_eq!(bare["buffers"]["checkpoints"], 0);
+        assert_eq!(bare["buffers"]["prompt_checkpoints"], 0);
+        assert_eq!(bare["buffers"]["cache_target"], 11968 * mib);
+        assert!(error(&mut plan(ctx, slots, 14015, 30720)).contains("host"));
+        assert!(error(&mut plan(ctx, slots, 15950, 24576)).contains("system RAM"));
+        let roomy = config(&mut plan(ctx, slots, 24576, 49152));
+        assert!(roomy["buffers"].get("fixed_mirror").is_none());
+        assert!(roomy["buffers"]["checkpoints"].as_u64().unwrap() > 0);
     }
 }
 

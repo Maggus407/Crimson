@@ -25,20 +25,29 @@ fn cancel_marker(phase: &str, w: Window) {
 
 pub(super) use layout::Layout;
 
-#[cfg(feature = "kv-sweep")]
 impl Decoder<'_> {
-    pub(crate) fn check_sweep_layout(rt: &crate::budget::Runtime) -> Result<()> {
-        // A request without an explicit page count can fall back at load.
-        // Strict requests must pass the same layout checks during planning.
+    /// Validate explicit sweep settings before listening, without a GPU.
+    /// A pinned sweep without a page count can fall back at load.
+    pub fn check_sweep_layout(
+        ctx: u32,
+        hot: u32,
+        q8: bool,
+        seqs: usize,
+        vision: bool,
+    ) -> Result<()> {
+        #[cfg(not(feature = "kv-sweep"))]
+        let _ = (ctx, hot, q8, seqs, vision);
+        #[cfg(feature = "kv-sweep")]
         if let Some((_, pages, bounded)) = layout::configured()?
             && (std::env::var_os("PF_KV_SWEEP_PAGES").is_some() || overlay::requested())
         {
-            layout::check_profile(rt.q8, rt.seqs, rt.vision.is_some())?;
-            overlay::plan(rt.ctx, rt.hot, pages, bounded)?;
+            layout::check_profile(q8, seqs, vision)?;
+            overlay::plan(ctx, hot, pages, bounded)?;
         }
         Ok(())
     }
 
+    #[cfg(feature = "kv-sweep")]
     pub(crate) fn check_sweep_options() -> Result<()> {
         layout::configured().map(|_| ())
     }

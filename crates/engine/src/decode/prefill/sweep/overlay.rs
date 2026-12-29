@@ -13,12 +13,31 @@ fn unavailable() -> gpu::Error {
 }
 
 fn overlay(ctx: u32, hot: u32, pages: u32, bounded: bool) -> Result<Layout> {
+    measured_overlay(ctx, hot, pages, bounded, Decoder::xtx_code())
+}
+
+// Append a disjoint suffix *after* the unmodified prefill layout. Every
+// byte is included in both Device::buffer and the preflight extra. Keep K,
+// V, every index, the decode views and both history copies exactly in place.
+fn measured_overlay(ctx: u32, hot: u32, pages: u32, bounded: bool, extra: bool) -> Result<Layout> {
     let owner = match (ctx, hot, pages, bounded) {
         (524288, 16384 | 32768, 280, false) => 61440,
         (1048576, 16384 | 32768 | 65536, 512, true) => 105472,
         _ => return Err(unavailable()),
     };
     let mut l = Layout::for_mode(ctx, owner, pages, bounded)?;
+    if extra {
+        if (ctx, hot, pages, bounded) != (1048576, 16384, 512, true) {
+            return Err(unavailable());
+        }
+        let append = 96u64 * 1703936;
+        l.bytes = l
+            .bytes
+            .checked_add(append)
+            .filter(|&n| n <= gpu::ARENA_MAX)
+            .ok_or_else(unavailable)?;
+        l.validate(0, l.plane, l.rings, l.bytes)?;
+    }
     let ring = AttnCache::host_bytes(hot, true);
     // For copy i the source minus destination is physical_rings -
     // (i+1)*ring. This is smallest at the last layer. If the gap
@@ -91,6 +110,39 @@ impl Decoder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extra_experts_are_separate_and_charged() {
+        let base = measured_overlay(1048576, 16384, 512, true, false).unwrap();
+        let more = measured_overlay(1048576, 16384, 512, true, true).unwrap();
+        assert_eq!(more.rings, base.rings);
+        assert_eq!(more.plane, base.plane);
+        assert_eq!(more.index, base.index);
+        assert!(more.moves().eq(base.moves()));
+        assert_eq!(more.bytes, base.bytes + 96 * 1703936);
+        assert!(more.bytes <= gpu::ARENA_MAX);
+        assert!(
+            more.validate(0, more.plane, more.rings, more.bytes - 1)
+                .is_err()
+        );
+        assert!(more.validate(0, more.plane, more.rings, more.bytes).is_ok());
+        assert!(
+            more.moves()
+                .all(|(s, d)| s + more.index <= base.bytes && d + more.index <= region(base).0)
+        );
+        assert_eq!(region(base).0, region(more).0);
+        assert_eq!(region(more).1 / 1703936, 664);
+        contents(more);
+        for (c, h, p, b) in [
+            (524288, 16384, 280, false),
+            (1048576, 32768, 512, true),
+            (1048576, 16384, 280, true),
+            (1048576, 65536, 512, true),
+            (1048576, 16384, 512, false),
+        ] {
+            assert!(measured_overlay(c, h, p, b, true).is_err());
+        }
+    }
+
     // A unit is one aligned block, not a byte. Use the actual in-place
     // move order and then overwrite both neighbors of every indexer.
     fn contents(l: Layout) {

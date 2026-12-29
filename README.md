@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="#performance">Performance</a> · <a href="#harness">Harness</a> ·
+  <a href="#performance">Performance</a> · <a href="docs/harness/README.md">Harness</a> ·
   <a href="#download">Download</a> · <a href="#quick-start">Quick start</a> ·
   <a href="docs/server.md">API</a> · <a href="docs/benchmarks.md">Benchmarks</a>
 </p>
@@ -27,26 +27,50 @@ coding harness, or call the API directly.
 
 ### Everyday use · 128K default and 256K
 
-Crimson starts with a **128K window**. On these tasks the XTX generated **about 300 tokens/s**
-with all expert weights in VRAM. Both setups below used high GPU clocks.
-The optional 256K setup kept 61,440 positions of the attention cache on the GPU.
+Crimson starts with a **128K window**. A window is the maximum space for
+the prompt and answer together. The input column shows how much of that
+space the prompt actually used. At **249,978 input tokens**, the new
+256K daily profile generated **292.8 tok/s** on the source code
+task. It took **41.44 s** to read the prompt and return the first token.
 
-| Workload | Window | Input tokens | Output tokens | Prefill | First output | Decode |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Reasoning | 128K | 407 | 512 | 3,700 tok/s | 118 ms | 301.4 tok/s |
-| Copy | 128K | 1,307 | 512 | 5,211 tok/s | 259 ms | 285.3 tok/s |
-| Code guide | 128K | 19,505 | 512 | 5,143 tok/s | 3.80 s | **323.5 tok/s** |
-| Reasoning | 256K | 407 | 512 | 3,986 tok/s | 110 ms | 306.7 tok/s |
-| Copy | 256K | 1,307 | 512 | 5,729 tok/s | 236 ms | 289.1 tok/s |
-| Code guide | 256K | 19,505 | 512 | 6,463 tok/s | 3.03 s | **319.0 tok/s** |
-| Source code | 256K | 249,978 | 512 | 5,354 tok/s | 46.70 s | 258.0 tok/s |
+| Workload | Window and profile | Input tokens | Output tokens | Prefill | First output | Decode |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Reasoning | 128K · two drafts | 407 | 512 | 4,135 tok/s | 106 ms | 310.6 tok/s |
+| Copy | 128K · two drafts | 1,307 | 512 | 4,938 tok/s | 272 ms | 298.8 tok/s |
+| Code guide | 128K · two drafts | 19,505 | 512 | 6,737 tok/s | 2.90 s | 332.9 tok/s |
+| Source code | 256K · `--daily` | 249,978 | 512 | 6,033 tok/s | 41.44 s | 292.8 tok/s |
 
-**Prefill** is how fast Crimson reads your prompt. **Decode** is how fast it writes
-the answer. The window includes both. These results use 2,048-token chunks.
-When less VRAM was available, the 128K server selected smaller chunks. Code guide
-prefill fell to 4,628 tok/s while decode stayed at 322.5 tok/s.
+**Prefill** is how fast Crimson reads a prompt. **Decode** is how fast
+it writes the answer. These are cold requests with the model loaded,
+temperature 1 and thinking on. The 128K rows show medians over five
+seeds. The 256K row uses seed 1 on two fresh starts. The median for
+eight [warm repeats](docs/c102.md#reusing-a-long-prefix) was
+**310.9 tok/s** with one input token to process.
 
-### Opt-in XTX profiles · 64K to 1M
+### Python, prose and chat · 64K to 256K
+
+Each cell shows decode in **tok/s**, from v0.4.0 with automatic drafts
+to the [`--daily` profile](docs/c102.md#daily-profile) in v0.5.0.
+Both sides use one sequence, the same GPU ring and the same automatic
+draft policy. The 1M [coding profile](docs/c102.md#1m-coding-profile)
+has a separate near-capacity table below.
+
+| Window | Input tokens | Python | English prose | German chat |
+| --- | ---: | ---: | ---: | ---: |
+| 256K | 2,048 | 331.1 → **363.0** | 277.5 → **303.9** | 230.6 → **253.7** |
+| 256K | 8,192 | 324.9 → **351.3** | 282.5 → **307.5** | 239.2 → **261.9** |
+| 64K | 65,024 | 315.8 → **353.9** | 260.0 → **292.7** | 235.0 → **265.5** |
+| 128K | 128,000 | 301.8 → **344.3** | 262.3 → **298.8** | 239.5 → **274.4** |
+| 256K | 250,000 | 288.8 → **322.0** | 247.6 → **277.6** | 213.3 → **240.4** |
+
+These are separate tasks at temperature 0 with thinking off, no prompt
+reuse and 256 output tokens. Rates divide total output tokens by total
+decode time across three distinct prompts and two passes. The generated
+token IDs matched for every pair. Both tables above use high GPU clocks.
+[Inputs, settings and results by prompt length](docs/c102.md#daily-measurements)
+include the slower tasks and the variation between runs.
+
+### Original two-draft XTX profiles · 64K to 1M
 
 With **1,000,000 input tokens** in a 1,048,576-token window, Crimson took
 **182.22 s to the first token** and generated **219.0 tok/s** on the prose
@@ -71,25 +95,33 @@ thinking off. The two longest windows were **95.4% full before generation**.
 [Enable the profiles and see paired results](docs/c102.md) ·
 [Earlier long-context measurements](docs/benchmarks.md#long-context-expert-placement)
 
-The 512K and 1M profiles store the full history in host RAM. The GPU uses
+The original 512K and 1M profiles store the full history in host RAM. The GPU uses
 a 16,384-position ring during decode. A [separate compact prefill option](docs/xtx-context-checks.md#compact-prefill)
 is available for the original 512K profile.
 
+For two independent 512K slots, see the [host memory plan](docs/server.md#planning-for-512k-and-1m-on-smaller-hosts).
+Crimson v0.5.0 adds an optional [two-slot disk cache on Linux](docs/server.md#conversations-on-disk)
+for reuse after a clean restart. The performance tables measure a single slot.
+
 ### Near the context limit · 1,048,064 input tokens
 
-These are separate runs with the [public Qwen4 v2 prompts](https://github.com/nicejunjie/Strata-rdna3/tree/v2.0.0/benchmarks/prompts/Qwen4-v2).
-All three input token hashes matched for each task. The first two rows are
-medians over three trials with 256 output tokens, temperature 0 and seed 42.
-The last run used the 512 remaining positions for the answer.
+On the [public Qwen4 v2 prompts](https://github.com/nicejunjie/Strata-rdna3/tree/v2.0.0/benchmarks/prompts/Qwen4-v2),
+a development build of the [1M coding profile](docs/c102.md#1m-coding-profile)
+reached **261.2 tok/s for Python** and **220.9 tok/s for English prose**.
+The first two rows are medians over three prompts each. The last run filled all
+1,048,576 positions. Each run used temperature 0, seed 42, thinking off and
+a cold prompt cache. Prefill and first-token times are for the new profile.
 
-| Workload | Input tokens | Output tokens | Prefill | First visible text | Decode |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Python | 1,048,064 | 256 | 5,488 tok/s | 191.26 s | **222.6 tok/s** |
-| English | 1,048,064 | 256 | 5,486 tok/s | 191.27 s | **198.6 tok/s** |
-| Python · full window | 1,048,064 | 512 | 5,491 tok/s | 191.16 s | **229.3 tok/s** |
+| Workload | Output tokens | v0.4.0 decode | `--code` decode | Prefill | Server TTFT | First visible text |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Python | 256 | 222.6 tok/s | **261.2 tok/s** | 5,486 tok/s | 191.05 s | 191.26 s |
+| English prose | 256 | 198.6 tok/s | **220.9 tok/s** | 5,486 tok/s | 191.05 s | 191.21 s |
+| Python · full window | 512 | 229.3 tok/s | **264.2 tok/s** | 5,496 tok/s | 190.71 s | 190.93 s |
 
-Crimson returned all three requested audit numbers in each trial.
-[Method and per-trial results](docs/c102.md#near-capacity-checks)
+These are development measurements, with the model already loaded.
+All 2,048 output token IDs matched the v0.4.0 poll bundle, and each
+response included the three requested audit numbers.
+[Commands, per-prompt results and timing method](docs/c102.md#near-capacity-checks)
 
 **Retrieval remains experimental.** On a separate test, the model returned
 3 of 5 current records at both depths. Two answers used outdated values.
@@ -102,6 +134,11 @@ Crimson returned all three requested audit numbers in each trial.
 [Other Radeon cards (experimental)](docs/setup.md#smaller-rdna3-cards)
 
 ## Download
+
+Both v0.5.0 XTX bundles include `xtx_profiles.py`. Use
+[`--daily` for 64K to 256K](docs/c102.md#daily-profile) or
+[`--code` for 1M](docs/c102.md#1m-coding-profile). The original
+two-draft profiles are still available.
 
 1. Get the [Linux x86-64 release](https://github.com/Maggus407/Crimson/releases).
    Choose the **poll** archive, verify its checksum and extract it. Keep the binaries together.
@@ -116,11 +153,27 @@ Install the [build requirements](docs/setup.md#requirements), then run
 ```sh
 git clone https://github.com/Maggus407/Crimson.git
 cd Crimson
-cargo build --release --locked -p server -p cli
+cargo build --release --locked -p server -p cli --features engine/kv-overlap
 cd target/release
 ```
 
 </details>
+
+### Experimental multi-GPU inference
+
+Build the server from source to split Qwen4 across multiple Radeon cards.
+
+```sh
+cargo build --release --locked -p server --features multi-gpu
+```
+
+Use distinct Vulkan device UUIDs with `--devices`. Start with
+`--parallel-mode pipeline --layer-cut auto`, `--seqs 1 --spec 0 --park 0`,
+`--no-suffix --kv q8 --prefill f16` and `--print-plan`. Layer splits,
+handoff and replicas have different memory requirements.
+[Setup, modes and test coverage](research/multi-gpu/README.md)
+describe the current limits. This path is experimental and text only.
+All performance figures above use a single GPU.
 
 ## Quick start
 

@@ -43,6 +43,34 @@ pub(super) fn prepared(
         report["disk_cache"] = json!({"requested":true,"mode":"not_admitted"});
     }
     let result = (|| {
+        let daily = std::env::var_os("CRIMSON_XTX_DAILY").is_some();
+        if daily
+            && !(Decoder::xtx_daily()
+                && opt.daily_layout()
+                && std::env::var("ATTN_SCORE_WIN").as_deref() == Ok("1")
+                && [
+                    "ATTN_XP",
+                    "ATTN_SPARSE_XP",
+                    "ATTN_SPARSE_AHEAD",
+                    "CRIMSON_XTX_CODE",
+                ]
+                .iter()
+                .all(|key| std::env::var_os(key).is_none())
+                && Decoder::xtx_expert_budget_for(
+                    name,
+                    engine::decode::pf_max(),
+                    engine::decode::pf_batch(),
+                ))
+        {
+            return Err("unsupported XTX daily profile".into());
+        }
+        if std::env::var_os("CRIMSON_XTX_CODE").is_some()
+            && !(Decoder::xtx_code()
+                && expert::requested(opt)
+                && std::env::var_os("ATTN_SPARSE_AHEAD").is_none())
+        {
+            return Err("unsupported XTX code profile".into());
+        }
         if opt.seqs > 2
             && (!name
                 .split('(')
@@ -77,6 +105,9 @@ pub(super) fn prepared(
         for (layout, batch) in candidates {
             let mut cost = layout.cost_on(Some(name), batch)?;
             cost.keep = opt.placement.keep;
+            if host::mirror_candidate(opt) {
+                cost.allow_fixed_mirror(&layout, opt.disk_requested);
+            }
             let mut choose = |n| {
                 cost.choose_prepared(plans, s, n, &order, opt.depth.drafts() > 0, |a| {
                     describe_layout(&mut report, layout, r.hot, batch);
@@ -109,6 +140,15 @@ pub(super) fn prepared(
         };
         describe_layout(&mut report, layout, r.hot, batch);
         describe_cost(&mut report, &a, s, r.park, r.cache_limit);
+        if daily
+            && (layout.hot != opt.hot
+                || !a.layers.is_empty()
+                || !Decoder::xtx_expert_budget_for(name, layout.chunk, batch))
+        {
+            return Err(
+                "XTX daily profile requires the planned ring and 2048/8192 F16 batches".into(),
+            );
+        }
         if opt.disk_requested {
             describe_disk(&mut report, &a, s, opt.host_cache_budget);
         }
@@ -179,6 +219,15 @@ pub(super) fn describe_cost(
             "vision_host":c.vision_host,"vision_ram":c.vision_ram,"device_keep":c.keep.bytes(),
             "driver_slack":engine::budget::DRIVER_SLACK,"cache_target":c.host_kv+c.checkpoints+c.park_target,
             "weight_reserve":c.reserve,"system_keep":c.host_keep});
+    if c.mirror_seats != 0 {
+        report["buffers"]["fixed_mirror"] = json!(true);
+        report["buffers"]["prompt_checkpoints"] =
+            json!(if c.checkpoints > 0 { c.mirror_seats } else { 0 });
+        report["buffers"]["host_heap_keep"] = json!(c.heap_keep());
+    }
+    if let Some(message) = host::note(c, park, a.system, s.ram) {
+        report["buffers"]["host_warning"] = json!(message);
+    }
     if c.sweep_tail != 0 {
         report["buffers"]["sweep_tail"] = json!(c.sweep_tail);
     }
@@ -206,6 +255,12 @@ pub(super) fn describe_disk(
         "park":c.host_kv+c.checkpoints+c.park_target,
         "import_empty":c.host_kv+b.peak,"export_selected":c.host_kv+b.peak
     });
+    if c.mirror_seats != 0 {
+        report["buffers"]["mirror_staging"] = json!(c.mirror_staging);
+        for phase in ["serve", "park", "import_empty", "export_selected"] {
+            report["disk_cache"][phase] = json!(d.cache_target);
+        }
+    }
     d.cache_target
 }
 

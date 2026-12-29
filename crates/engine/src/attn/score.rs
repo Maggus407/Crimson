@@ -1,6 +1,36 @@
 use super::*;
 
 impl AttnKernels {
+    pub(super) fn xtx_score_grid(blocks: u32, scan: u32, iq: u64, pooled: u64) -> bool {
+        // A 256K ring uses a 32K-block scan through 131,072 tokens.
+        // Its score scratch keeps the stride of the full 64K-block plane.
+        let full = matches!(blocks, 16_384 | 32_768 | 65_536 | 262_144) && scan == blocks;
+        let partial = blocks == 65_536 && scan == 32_768;
+        (full || partial) && iq.is_multiple_of(16) && pooled.is_multiple_of(8)
+    }
+
+    pub(super) fn xtx_score_kernels(
+        gpu: &Gpu,
+        xp: bool,
+        xp_sparse: bool,
+    ) -> Result<Option<[Kernel; 4]>> {
+        if xp
+            || xp_sparse
+            || !(crate::decode::Decoder::xtx_code() || crate::decode::Decoder::xtx_daily())
+            || !crate::decode::Decoder::xtx_expert_budget_for(
+                &gpu.name,
+                crate::decode::pf_max(),
+                crate::decode::pf_batch(),
+            )
+        {
+            return Ok(None);
+        }
+        let create = |cols| gpu.kernel("attn_score_win", kernels::XTX_SCORE_WIN, 32, &[cols]);
+        let kernels = [create(1)?, create(2)?, create(3)?, create(4)?];
+        eprintln!("engine: XTX four-lane decode scorer ready");
+        Ok(Some(kernels))
+    }
+
     /// Keep reference and tuning experiments independent of the opt-in.
     fn xtx_select(gpu: &Gpu, xp: bool, xp_sparse: bool) -> bool {
         !xp && !xp_sparse
@@ -71,5 +101,37 @@ impl AttnKernels {
             gpu.kernel("attn_topk_wide2", kernels::ATTN_TOPK_WIDE2, 32, &[])?
         };
         Ok((topk, combine, [sliced, merge]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn four_lane_layout_only_for_measured_aligned_score_windows() {
+        let eligible = AttnKernels::xtx_score_grid;
+        for (blocks, scan) in [
+            (16384, 16384),
+            (32768, 32768),
+            (65536, 32768),
+            (65536, 65536),
+            (262144, 262144),
+        ] {
+            assert!(eligible(blocks, scan, 16, 8));
+            assert!(eligible(blocks, scan, 2048, 8192));
+            assert!(!eligible(blocks, scan, 16, 4));
+            for i in [4, 8, 12] {
+                assert!(!eligible(blocks, scan, i, 8));
+            }
+            for n in [0, scan - 1, scan + 1] {
+                assert!(!eligible(blocks, n, 16, 8));
+            }
+        }
+        for n in [8192, 131072, 262143, 262145] {
+            assert!(!eligible(n, n, 16, 8));
+        }
+        for stride in [16384, 131072, 262144] {
+            assert!(!eligible(stride, 32768, 16, 8));
+        }
     }
 }

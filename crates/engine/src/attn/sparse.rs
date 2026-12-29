@@ -37,7 +37,7 @@ impl AttnKernels {
         assert!(!self.xp_sparse, "xp_attn_sparse has no tiered form");
         #[cfg(feature = "kernel-tuning")]
         self.trials.set_tier(gpu, hot, slots)?;
-        #[cfg(all(feature = "xtx-sparse", not(feature = "kernel-tuning")))]
+        #[cfg(not(feature = "kernel-tuning"))]
         if let Some(xtx) = &mut self.xtx {
             xtx.set_ring(gpu, hot, slots)?;
         }
@@ -188,7 +188,7 @@ impl AttnKernels {
         cols: u32,
     ) {
         let kernel = self.sparse_k(q8);
-        #[cfg(all(feature = "xtx-sparse", not(feature = "kernel-tuning")))]
+        #[cfg(not(feature = "kernel-tuning"))]
         let kernel = match &self.xtx {
             Some(xtx) if q8 && self.hot != 0 && !self.shallow() => {
                 xtx.ring.as_ref().expect("tiered sparse kernel")
@@ -319,7 +319,7 @@ impl AttnKernels {
     pub fn destroy(self, gpu: &Gpu) {
         #[cfg(feature = "kernel-tuning")]
         self.trials.destroy(gpu);
-        #[cfg(all(feature = "xtx-sparse", not(feature = "kernel-tuning")))]
+        #[cfg(not(feature = "kernel-tuning"))]
         if let Some(xtx) = self.xtx {
             gpu.destroy_kernel(xtx.plain);
             if let Some(k) = xtx.ring {
@@ -336,6 +336,7 @@ impl AttnKernels {
             .chain(self.sparse)
             .chain(one)
             .chain(win)
+            .chain(self.xtx_score.into_iter().flatten())
             .chain(sliced)
             .chain(mm)
         {
@@ -345,16 +346,18 @@ impl AttnKernels {
 }
 
 /// Dedicated decode kernels. Keep the existing sparse pipelines for prefill and F16.
-#[cfg(all(feature = "xtx-sparse", not(feature = "kernel-tuning")))]
+#[cfg(not(feature = "kernel-tuning"))]
 pub(super) struct XtxSparse {
     plain: Kernel,
     ring: Option<Kernel>,
 }
 
-#[cfg(all(feature = "xtx-sparse", not(feature = "kernel-tuning")))]
+#[cfg(not(feature = "kernel-tuning"))]
 impl XtxSparse {
-    pub(super) fn new(gpu: &Gpu, xp: bool) -> Result<Option<Self>> {
-        if xp || !eligible(&gpu.name) || std::env::var_os("ATTN_SPARSE_AHEAD").is_some() {
+    pub(super) fn new(gpu: &Gpu, xp: bool, profile: bool) -> Result<Option<Self>> {
+        let enabled = cfg!(feature = "xtx-sparse") || profile;
+        if !enabled || xp || !eligible(&gpu.name) || std::env::var_os("ATTN_SPARSE_AHEAD").is_some()
+        {
             return Ok(None);
         }
         let plain = Self::pipeline(gpu, 0, 0)?;
@@ -382,7 +385,7 @@ impl XtxSparse {
     }
 }
 
-#[cfg(all(feature = "xtx-sparse", not(feature = "kernel-tuning")))]
+#[cfg(not(feature = "kernel-tuning"))]
 fn eligible(name: &str) -> bool {
     let model = name.split_once(" (").map_or(name, |(model, _)| model);
     // Match whole model tokens. Other Navi 31 boards have different tuning.
@@ -392,5 +395,5 @@ fn eligible(name: &str) -> bool {
         && parts.next() == Some("RX")
 }
 
-#[cfg(all(test, feature = "xtx-sparse", not(feature = "kernel-tuning")))]
+#[cfg(all(test, not(feature = "kernel-tuning")))]
 mod tests;

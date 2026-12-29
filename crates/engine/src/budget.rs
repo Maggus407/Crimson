@@ -120,6 +120,10 @@ pub struct Cost {
     pub vision_host: u64,
     pub vision_ram: u64,
     pub host_keep: u64,
+    /// Number of seats in a capped long-context mirror, or zero for normal admission.
+    pub mirror_seats: usize,
+    /// Dedicated disk transfer block shared by all fixed prompt checkpoints.
+    pub mirror_staging: u64,
     pub reserve: u64,
     pub ple: u64,
 }
@@ -180,7 +184,8 @@ impl Runtime {
             return Err("compact prefill requires the pinned 512K XTX text profile".into());
         }
         #[cfg(feature = "kv-sweep")]
-        decode::Decoder::check_sweep_layout(self).map_err(|e| e.to_string())?;
+        decode::Decoder::check_sweep_layout(ctx, hot, q8, seqs, self.vision.is_some())
+            .map_err(|e| e.to_string())?;
         let host_kv = decode::resident_host_bytes(ctx, hot, q8, seqs);
         let mut decoder = decode::text_buffers(ctx, hot, q8, seqs).map_err(|e| e.to_string())?
             - host_kv
@@ -253,6 +258,8 @@ impl Runtime {
             vision_host,
             vision_ram,
             host_keep: decode::HOST_KEEP,
+            mirror_seats: 0,
+            mirror_staging: 0,
             reserve: self.reserve,
             ple: self.ple,
         })
@@ -343,33 +350,8 @@ impl Cost {
             .ok_or("staging size overflow")?;
         let live = self.host_kv + self.vision_host;
         let tower = if self.vision_host > 0 { staging } else { 0 };
-        // The decoder checks HOST_KEEP even for untiered optional buffers.
-        // Price whole checkpoint slots first, then use spare room for parking.
-        let heap_room = s
-            .effective(2)
-            .free()
-            .saturating_sub(host_weights + live + self.host_keep);
-        let ram_room = s
-            .ram
-            .saturating_sub(self.ple)
-            .saturating_sub(self.gather_ram)
-            .saturating_sub(host_weights + live + self.vision_ram + self.host_keep);
-        let room = heap_room.min(ram_room);
-        let slot = decode::checkpoint_capacity(1) / decode::CKPT_SLOTS as u64;
-        let mut cost = *self;
-        cost.checkpoints = room.min(self.checkpoints) / slot * slot;
-        cost.park_target = self.park_target.min(room - cost.checkpoints);
-        if cost.park_target < slot {
-            cost.park_target = 0;
-        }
-        let cache = cost.checkpoints + cost.park_target;
-        let keep = if self.host_kv > 0 || cache > 0 {
-            self.host_keep
-        } else {
-            0
-        };
-        let tower_keep = if self.host_kv > 0 { self.host_keep } else { 0 };
-        let serving = live + (tower + tower_keep).max(cache + keep);
+        let (cost, serving, tower) = self.host_layout(s, host_weights, live, tower);
+        let cache = cost.checkpoints + cost.park_target + cost.mirror_staging;
         let host = host_weights
             .checked_add(upload.max(serving))
             .ok_or("host size overflow")?;
@@ -389,7 +371,9 @@ impl Cost {
 }
 
 mod disk;
+mod mirror;
 pub use disk::DiskPlan;
+pub use mirror::MirrorBudget;
 mod select;
 pub use select::Plans;
 mod sweep;

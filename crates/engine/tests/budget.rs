@@ -608,6 +608,109 @@ fn reject_unsupported_or_overflowing_geometry_without_allocation() {
 }
 
 #[test]
+fn fixed_mirror_admits_tight_gtt_without_borrowing_system_ram() {
+    let Some(m) = model() else { return };
+    let order = SpillOrder::default();
+    let mib = 1 << 20;
+    for (ctx, seqs) in [(524288, 2), (1048576, 1)] {
+        for vision in [None, Some((2 * mib, 940 * mib, 3 * mib))] {
+            let r = Runtime {
+                ctx,
+                seqs,
+                vision,
+                hot: 65536,
+                cache_limit: Some(13 * GIB),
+                park: 0,
+                ..profile()
+            };
+            let mut tight = snapshot(false);
+            tight.ram = 30 * GIB;
+            tight.raw[2].budget = 15950 * mib;
+            let mut cost = r.cost().unwrap();
+            let choose = |c: engine::budget::Cost, s: &Snapshot| c.choose(&m, s, Some(0), &order);
+            assert!(choose(cost, &tight).is_err());
+            cost.allow_fixed_mirror(&r, false);
+            let a = choose(cost, &tight).unwrap();
+            assert!(a.fixed_mirror().is_some());
+            assert_eq!(a.cost.host_kv, 11968 * mib);
+            let points =
+                engine::decode::checkpoint_capacity(seqs) / engine::decode::CKPT_SLOTS as u64;
+            assert_eq!(a.cost.checkpoints, points);
+            assert_eq!(a.cost.mirror_staging, 0);
+            let mut disk = cost;
+            disk.allow_fixed_mirror(&r, true);
+            let restart = choose(disk, &tight).unwrap();
+            assert_eq!(restart.cost.checkpoints, points);
+            assert_eq!(restart.cost.mirror_staging, engine::decode::DISK_BLOCK);
+            assert_eq!(restart.system, a.system + engine::decode::DISK_BLOCK);
+            assert_eq!(restart.need[2], a.need[2] + engine::decode::DISK_BLOCK);
+            assert_eq!(a.cost.park_target, 0);
+            assert_eq!(a.cost.host_keep, 4 * GIB);
+            assert!(a.system >= a.cost.host_kv + r.ple + 4 * GIB);
+            assert!(a.need[2] >= a.cost.host_kv + a.cost.vision_host + 2 * GIB);
+            let mut less = tight;
+            less.ram = a.system - 1;
+            assert_eq!(choose(cost, &less).unwrap().cost.checkpoints, 0);
+            let mut less_heap = tight;
+            less_heap.raw[2].budget = a.need[2] - 1;
+            let bare = choose(cost, &less_heap).unwrap();
+            assert_eq!(bare.cost.checkpoints, 0);
+            assert_eq!(bare.need[2] + points, a.need[2]);
+            assert_eq!(bare.system + points, a.system);
+            let mut capped = cost;
+            capped.checkpoints = points - 1;
+            assert_eq!(choose(capped, &tight).unwrap().cost.checkpoints, 0);
+            less_heap.raw[2].budget = bare.need[2] - 1;
+            assert!(choose(cost, &less_heap).is_err());
+            less.ram = bare.system - 1;
+            assert!(choose(cost, &less).is_err());
+            assert!(a.recheck(&less).is_err());
+            let mut roomy = tight;
+            roomy.raw[2].budget = 24 * GIB;
+            let normal = choose(cost, &roomy).unwrap();
+            assert!(normal.fixed_mirror().is_none());
+            assert!(normal.cost.checkpoints > 0);
+            assert!(normal.recheck(&tight).is_err());
+            let mut parked = cost;
+            parked.allow_fixed_mirror(&Runtime { park: GIB, ..r }, true);
+            assert!(choose(parked, &tight).is_err());
+        }
+    }
+}
+
+#[test]
+fn dual_mirror_parking_and_q8_ngram_share_physical_ram() {
+    let Some(m) = model() else { return };
+    let order = SpillOrder::default();
+    let r = Runtime {
+        ctx: 524288,
+        seqs: 2,
+        hot: 65536,
+        ple: 203 * GIB / 10,
+        cache_limit: Some(20 * GIB),
+        park: 16 * GIB,
+        vision: Some((2 << 20, 940 << 20, 3 << 20)),
+        ..profile()
+    };
+    let mut c = r.cost().unwrap();
+    c.allow_fixed_mirror(&r, false);
+    let mut s = snapshot(false);
+    let a = c.choose(&m, &s, Some(0), &order).unwrap();
+    let live = a.cost.host_kv + a.cost.checkpoints + a.cost.park_target;
+    assert!(a.fixed_mirror().is_none());
+    assert_eq!(live, 20 * GIB);
+    assert!(a.cost.park_target < 8 * GIB);
+    let base = c.host_kv + c.vision_host + c.vision_ram + c.gather_ram + c.ple + c.host_keep;
+    assert_eq!(a.system, base + live - c.host_kv);
+    s.ram = base + GIB;
+    let small = a.recheck(&s).unwrap();
+    assert!(small.system <= s.ram);
+    assert!(small.cost.park_target + small.cost.checkpoints <= GIB);
+    s.ram = base - 1;
+    assert!(small.recheck(&s).is_err());
+}
+
+#[test]
 fn deep_plans_check_all_heaps_before_upload() {
     let Some(m) = model() else { return };
     let order = SpillOrder::default();

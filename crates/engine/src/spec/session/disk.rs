@@ -96,13 +96,14 @@ impl Session {
             let c = common(ident, &s.seq).min(cap);
             s.p.checkpoint_at(c as u32).map(|c| c as usize)
         });
-        parked.max().unwrap_or(0).max(live)
+        let other = self.disk_other_reach(dec, ident);
+        parked.max().unwrap_or(0).max(live).max(other)
     }
 
     /// The live sequence, with a checkpoint at its end first. `None` = shorter than `min`, or not
     /// a state that can be stored.
     pub fn disk_live(&mut self, dec: &mut Decoder, min: usize) -> Result<Option<Stored>> {
-        if !self.spec || self.fed < min.max(8) || !self.away.is_empty() {
+        if !self.spec || self.fed < min.max(8) || !self.disk_layout(dec) {
             return Ok(None);
         }
         let end = self.fed as u32;
@@ -113,11 +114,14 @@ impl Session {
                 dec.checkpoint_at(end) != Some(end),
             )
         });
-        if let Some(next) = self.seq.get(self.fed).copied() {
+        if !dec.prompt_only
+            && let Some(next) = self.seq.get(self.fed).copied()
+        {
             // An inexpensive early slot must not be the only state we can ever save.
             checkpoint(dec, &mut Stats::default(), self.fed, Some(next), &[])?;
             if dec.checkpoint_at(end) != Some(end)
                 && let Some(&victim) = dec.checkpoints().first()
+                && !(dec.seq_count() == 2 && victim as usize + 1 == self.np)
             {
                 dec.checkpoint_drop(victim);
                 checkpoint(dec, &mut Stats::default(), self.fed, Some(next), &[])?;
@@ -213,13 +217,37 @@ impl Session {
         park: usize,
         source: impl FnMut(&mut [u8]) -> bool,
     ) -> Result<DiskImport> {
-        if !s.valid() || !self.away.is_empty() || !s.points.contains(&target) {
+        self.disk_restore_beside(dec, s, target, park, None, source)
+    }
+
+    /// Restore into a free seat before considering a parked replacement.
+    /// The caller has booked any running generation and supplies its seat.
+    pub fn disk_restore_beside(
+        &mut self,
+        dec: &mut Decoder,
+        s: &Stored,
+        target: u32,
+        park: usize,
+        running: Option<usize>,
+        source: impl FnMut(&mut [u8]) -> bool,
+    ) -> Result<DiskImport> {
+        if !s.valid() || !s.points.contains(&target) {
             return Ok(DiskImport::Corrupt);
         }
+        let Some(seat) = self.disk_destination(dec, running, park) else {
+            return Ok(DiskImport::Busy);
+        };
         let result = dec.disk_import(
             &s.points,
             target,
             |d| {
+                if seat != d.seq_active() {
+                    let end = self.live_end();
+                    if self.fed != 0 && end.is_none() {
+                        return Ok(false);
+                    }
+                    self.turn(d, seat, end)?;
+                }
                 if self.fed != 0 && self.park_live(d, park)? != ParkOutcome::Parked {
                     return Ok(false);
                 }
@@ -230,6 +258,7 @@ impl Session {
             source,
         )?;
         if let DiskImport::Hit { .. } = result {
+            self.disk_ready = dec.seq_count() == 2;
             let len = target as usize;
             self.seq.extend_from_slice(&s.tokens[..len]);
             (self.fed, self.np, self.spec) = (len, s.np.min(len), true);

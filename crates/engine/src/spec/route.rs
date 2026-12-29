@@ -8,6 +8,7 @@
 //! the prefix of another resident sequence ([`Decoder::seq_fork`]).
 
 use super::*;
+mod persistence;
 
 /// The bookkeeping of a resident sequence the decoder is not working on: what [`Session`] holds of
 /// the live one.
@@ -105,8 +106,11 @@ impl Session {
         }
         // a sequence with a running generation is not for this request
         seats.retain(|s| self.pinned & (1 << s.0) == 0);
+        // A longer raw prefix on the other seat can have a much earlier
+        // checkpoint. Keep the just-restored seat for its matching request.
+        let restored = std::mem::take(&mut self.disk_ready);
         let to = (seats.iter().filter(|s| s.2 > 0))
-            .max_by_key(|s| (s.2, s.1, s.4))
+            .max_by_key(|s| (restored && s.0 == live && s.1 == self.fed, s.2, s.1, s.4))
             .or_else(|| seats.iter().filter(|s| s.3).min_by_key(|s| s.0 != live))
             .or_else(|| seats.iter().min_by_key(|s| s.4))
             .unwrap()

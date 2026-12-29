@@ -1,0 +1,70 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "ordered_sum.glsl"
+// Qwen4 decode on RADV gfx1100. A wave works on eight adjacent pooled
+// indexer keys. Each group of four lanes splits a 128-element dot product.
+// Match attn_score_win's 32 four-term dots, pairwise tree and head order.
+// Related design: Strata-rdna3 v2.0.0, docs/rdna3/QWEN4.md (QSA scorer).
+// Independent implementation. Grid x = ceil(scan / 32), subgroup size 32.
+// Queries require 16-byte alignment, pooled keys require 8-byte alignment.
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint COLS = 1u;
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Keys { f16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Query { vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    U32Buf step;
+    Query iq;
+    Keys pooled;
+    F32Buf score;
+    float scale;
+    uint stride;
+} p;
+shared vec4 qtile[4 * 128];
+
+void main() {
+    uint pos = p.step.v[0];
+    uint total = (pos + COLS) / 4u;
+    uint first = gl_WorkGroupID.x * 32u;
+    if (first >= total) return;
+    // Transpose each 4 x 8 panel of query vectors in shared memory.
+    // The four lanes in a group then fetch consecutive elements.
+    for (uint i = gl_LocalInvocationIndex; i < COLS * 128u; i += 128u) {
+        uint j = i & 31u;
+        qtile[i - j + j / 8u + (j % 8u) * 4u] = p.iq.v[i];
+    }
+    barrier();
+    uint lane = gl_SubgroupInvocationID % 4u;
+    uint block = first + gl_SubgroupID * 8u + gl_SubgroupInvocationID / 4u;
+    // Keep every lane live for the two shuffles, even in the final
+    // partial wave. Stores below honor each column's actual position.
+    uint root = min(block, total - 1u) * 32u + lane * 8u;
+    vec4 k[8u];
+    [[unroll]] for (uint j = 0u; j < 8u; j++)
+        k[j] = vec4(p.pooled.v[root + j]);
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        if (c < COLS) {
+            float sum = 0.0;
+            [[unroll]] for (uint h = 0u; h < 4u; h++) {
+                float d = ordered_sum(
+                    ordered_sum(
+                        ordered_sum(dot(k[0], qtile[c * 128u + h * 32u + lane + 0u * 4u]),
+                                    dot(k[1], qtile[c * 128u + h * 32u + lane + 1u * 4u])),
+                        ordered_sum(dot(k[2], qtile[c * 128u + h * 32u + lane + 2u * 4u]),
+                                    dot(k[3], qtile[c * 128u + h * 32u + lane + 3u * 4u]))),
+                    ordered_sum(
+                        ordered_sum(dot(k[4], qtile[c * 128u + h * 32u + lane + 4u * 4u]),
+                                    dot(k[5], qtile[c * 128u + h * 32u + lane + 5u * 4u])),
+                        ordered_sum(dot(k[6], qtile[c * 128u + h * 32u + lane + 6u * 4u]),
+                                    dot(k[7], qtile[c * 128u + h * 32u + lane + 7u * 4u]))));
+                d = ordered_sum(d, subgroupShuffleXor(d, 1u));
+                d = ordered_sum(d, subgroupShuffleXor(d, 2u));
+                sum = ordered_sum(sum, max(d, 0.0));
+            }
+            sum *= p.scale;
+            if (lane == 0u && block < (pos + c + 1u) / 4u)
+                p.score.v[c * p.stride + block] = sum > 0.0 ? sum : 0.0;
+        }
+    }
+}

@@ -131,7 +131,13 @@ impl Decoder<'_> {
             .saturating_sub(self.host_cache.available())
             .max(need.saturating_add(keep).saturating_sub(free));
         if short > 0 {
-            let slots: u64 = self.slot_free.iter().map(|b| b.size).sum();
+            // Prompt-only slots belong to the fixed admission even between
+            // requests. A transient allocation must never reclaim one.
+            let slots: u64 = if self.prompt_only {
+                0
+            } else {
+                self.slot_free.iter().map(|b| b.size).sum()
+            };
             let spare = if using_spare {
                 0
             } else {

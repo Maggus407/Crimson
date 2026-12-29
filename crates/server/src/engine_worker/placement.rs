@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 mod expert;
+mod host;
 mod limits;
 
 pub type Report = Arc<Mutex<Value>>;
@@ -253,6 +254,7 @@ pub(crate) fn replay(
 }
 
 pub(super) struct Setup {
+    pub mirror: Option<engine::budget::MirrorBudget>,
     pub hot: u32,
     pub chunk: Option<u32>,
     pub batch: Option<u32>,
@@ -312,6 +314,7 @@ pub(super) fn load(
         return Ok((
             dw,
             Setup {
+                mirror: None,
                 hot: opt.hot,
                 chunk: None,
                 batch: None,
@@ -368,6 +371,7 @@ pub(super) fn load(
     eprintln!("engine: placement {report}");
     g.enable_placement_checks(now.cap);
     let setup = Setup {
+        mirror: a.fixed_mirror(),
         hot: report["hot"].as_u64().unwrap() as u32,
         batch: Some(report["batch"].as_u64().unwrap() as u32),
         chunk: Some(report["chunk"].as_u64().unwrap() as u32),

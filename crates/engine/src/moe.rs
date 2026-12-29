@@ -139,9 +139,10 @@ pub struct MoeScratch {
     pub ids: u64,
     /// f32[8]
     pub wts: u64,
-    /// f32[8 × 512] routed gate, up, and swiglu outputs
+    /// f32[8 × 512] routed gate and up scratch. The fused path only writes h.
     pub g: u64,
     pub u: u64,
+    /// f32[8 × 512] routed SwiGLU output.
     pub h: u64,
     /// f32[8 × 2048] routed expert outputs
     pub ys: u64,
@@ -174,8 +175,10 @@ impl MoeScratch {
 
 #[cfg(feature = "kernel-tuning")]
 mod tune;
+mod xtx;
 
 pub struct MoeKernels {
+    gate_up: Option<Kernel>,
     #[cfg(feature = "kernel-tuning")]
     trials: tune::Routes,
     pub(crate) route: Kernel,
@@ -188,6 +191,7 @@ pub struct MoeKernels {
 impl MoeKernels {
     pub fn new(gpu: &Gpu) -> Result<MoeKernels> {
         Ok(MoeKernels {
+            gate_up: xtx::pipeline(gpu)?,
             #[cfg(feature = "kernel-tuning")]
             trials: tune::Routes::new(gpu)?,
             route: gpu.kernel("moe_route", kernels::MOE_ROUTE, 32, &[])?,
@@ -309,7 +313,8 @@ impl MoeKernels {
             x_div: N_USED,
             ..Batch::ONE
         };
-        if routed {
+        let fused = routed && self.gate_up(r, mv, w, s, x, cols);
+        if routed && !fused {
             mv.record_batch(r, w.gate.ty, w.gate.addr, 2048, FF, x, s.g, &gu(&w.gate));
             mv.record_batch(r, w.up.ty, w.up.addr, 2048, FF, x, s.u, &gu(&w.up));
         }
@@ -318,10 +323,10 @@ impl MoeKernels {
         }
         r.barrier();
         // 4. routed activation
-        if routed {
+        if routed && !fused {
             self.swiglu(r, s.g, s.u, s.h, cols * N_USED * FF);
+            r.barrier();
         }
-        r.barrier();
         // 5. routed down
         if routed {
             mv.record_batch(
@@ -364,6 +369,9 @@ impl MoeKernels {
     pub fn destroy(self, gpu: &Gpu) {
         #[cfg(feature = "kernel-tuning")]
         self.trials.destroy(gpu);
+        if let Some(k) = self.gate_up {
+            gpu.destroy_kernel(k);
+        }
         for k in [self.route, self.swiglu, self.swiglu_pack, self.combine] {
             gpu.destroy_kernel(k);
         }

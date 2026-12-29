@@ -19,7 +19,8 @@ pub fn checkpoint_capacity(seqs: usize) -> u64 {
     seqs as u64 * CKPT_SLOTS as u64 * slot
 }
 
-/// Host memory left free by checkpoints, parked sequences and the host blocks of a tiered cache.
+/// Physical RAM floor, also the host heap reserve for checkpoints and parking.
+/// A fixed mirror can use a separate Vulkan heap floor after admission.
 pub const HOST_KEEP: u64 = 4 << 30;
 
 /// One checkpoint: the copies of [`Decoder::ckpt_parts`] and the bookkeeping that goes with them.

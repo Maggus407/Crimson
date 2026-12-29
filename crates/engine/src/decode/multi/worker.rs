@@ -83,6 +83,7 @@ fn serve(
         false,
         1,
         resident,
+        None,
     )
     .map_err(|e| e.to_string())?;
     let mut dec = Pending::new(dec, Decoder::destroy);

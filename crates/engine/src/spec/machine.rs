@@ -60,6 +60,8 @@ pub struct Gen<'a> {
     /// The suffix index: built beside the prompt, joined when the prompt is in.
     index_job: Option<suffix::IndexJob>,
     index: suffix::SuffixIndex,
+    /// Require 16 contiguous tokens before preferring a copy over MTP in an answer.
+    long_answers: bool,
     adaptive: adaptive::Controller,
     full_two: full_two::Gate,
     bridge: bool,
@@ -152,6 +154,10 @@ impl<'a> Gen<'a> {
             phase: Phase::Prompt,
             index_job,
             index: Default::default(),
+            long_answers: np >= 262144
+                && cfg.suffix.is_some_and(|p| p.marks.is_some())
+                && !sess.private_side
+                && Decoder::xtx_code(),
             full_two: full_two::Gate::new(),
             adaptive: adaptive::Controller::new(
                 std::env::var("CRIMSON_ADAPTIVE_MTP").as_deref() == Ok("1"),
@@ -267,7 +273,7 @@ impl<'a> Gen<'a> {
             if self.defer_end {
                 dec.settle(np as u32 - 1, tok)?;
             } else {
-                checkpoint(dec, &mut self.st, np - 1, tok, &self.keep)?;
+                session::prompt_checkpoint(dec, &mut self.st, np - 1, tok, &self.keep)?;
             }
         }
         // committed tokens are fed before each proposal; the region starts where the prompt ends

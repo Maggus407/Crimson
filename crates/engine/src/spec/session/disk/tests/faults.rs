@@ -1,7 +1,7 @@
 //! Small GPU fixture. Long contexts use the bounded streaming HTTP harness.
 use super::*;
 
-fn equal(a: &Generated, b: &Generated) {
+pub(super) fn equal(a: &Generated, b: &Generated) {
     let (a0, b0) = (
         a.first_logits.as_ref().unwrap(),
         b.first_logits.as_ref().unwrap(),

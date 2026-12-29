@@ -114,6 +114,14 @@ impl SuffixIndex {
         (shared >= k).then_some(shared)
     }
 
+    /// On a long prompt, common punctuation can complete eight tokens without
+    /// identifying the right continuation. Verify the preceding tokens from
+    /// the very same occurrence, keeping the index, marks and proposal intact.
+    pub(super) fn confirm_answer_match(&self, k: usize) -> bool {
+        const LIMIT: usize = 2 * KMAX;
+        self.matched_left(k, LIMIT) == Some(LIMIT)
+    }
+
     /// Appends tokens that are part of the sequence (prompt or committed).
     pub fn feed(&mut self, toks: &[u32]) {
         self.toks.extend_from_slice(toks);
@@ -208,7 +216,7 @@ impl Region {
 /// When a suffix proposal replaces the MTP drafts of a round (TODO C4).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SuffixPolicy {
-    /// Shortest match that is used, per [`Region`] (thinking, answer, tool call); `None` = never.
+    /// Shortest match considered, per [`Region`] (thinking, answer, tool call); `None` = never.
     pub min_k: [Option<usize>; 3],
     /// Token ids of `<think>`, `</think>`, `<tool_call>`, `</tool_call>`; without them every position is
     /// [`Region::Answer`].

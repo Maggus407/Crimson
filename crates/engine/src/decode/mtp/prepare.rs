@@ -64,8 +64,13 @@ impl<'g> Decoder<'g> {
         if !self.cmd_win.iter().flatten().all(|(_, addr)| *addr == base) {
             return Ok(());
         }
+        let max_depth = if Self::xtx_code() && self.ctx == 1048576 && self.fixed_directory() {
+            3
+        } else {
+            2
+        };
         for confirmed in 1..=MAX_COLS as u32 {
-            for depth in 0..=2 {
+            for depth in 0..=max_depth {
                 let key = key(base, confirmed, depth);
                 if self.cmd_draft.contains_key(&key) {
                     continue;
@@ -92,7 +97,7 @@ mod tests {
         let mut keys = std::collections::BTreeSet::new();
         let base = 1u64 << 38;
         for n in 1..=MAX_COLS as u32 {
-            for depth in 0..=2 {
+            for depth in 0..=3 {
                 let k = key(base, n, depth);
                 assert!(keys.insert(k));
                 assert_eq!(k, (base + u64::from(n - 1) * 8192 * 4, n - 1, depth));
@@ -100,6 +105,6 @@ mod tests {
                 assert!(STEP_MTP_OUT + STEP_MTP_OUT_STRIDE * u64::from(depth) <= STEP_MTP_H);
             }
         }
-        assert_eq!(keys.len(), MAX_COLS * 3);
+        assert_eq!(keys.len(), MAX_COLS * 4);
     }
 }

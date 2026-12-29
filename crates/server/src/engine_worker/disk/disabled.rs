@@ -32,6 +32,7 @@ pub(super) fn restore(
     _: &mut Shop<'_, '_, '_>,
     _: &GenRequest,
     _: &[crate::tower::Rows],
+    _: Option<&engine::spec::Gen<'_>>,
 ) -> gpu::Result<Option<Value>> {
     Ok(None)
 }

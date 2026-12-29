@@ -9,13 +9,15 @@ pub use cols::AttnSeq;
 pub struct AttnKernels {
     #[cfg(feature = "kernel-tuning")]
     pub(super) trials: tune::Trials,
-    #[cfg(all(feature = "xtx-sparse", not(feature = "kernel-tuning")))]
+    #[cfg(not(feature = "kernel-tuning"))]
     pub(super) xtx: Option<super::sparse::XtxSparse>,
     /// `[F16 cache, Q8_0 cache]` variants.
     pub(crate) prep: [Kernel; 2],
     pub(crate) score: Kernel,
     /// `attn_score_win` for 1 … 4 columns (TODO Q6): the scores of a decode window in one grid.
     pub(crate) score_win: [Kernel; 4],
+    /// Optional exact four-lane window scorer for the opt-in XTX profiles.
+    pub(crate) xtx_score: Option<[Kernel; 4]>,
     /// `pf_iq16` / `pf_attn_score` (TODO F6): the scores of a prefill round as one WMMA product,
     /// `[single f16 queries, split queries]`.
     pub(crate) iq16: [Kernel; 2],
@@ -111,16 +113,18 @@ impl AttnKernels {
             ("attn_sparse", kernels::ATTN_SPARSE)
         };
         let (topk, combine, topk_sliced) = Self::selection_kernels(gpu, xp, xp_sparse)?;
+        let xtx_score = Self::xtx_score_kernels(gpu, xp, xp_sparse)?;
         Ok(AttnKernels {
             #[cfg(feature = "kernel-tuning")]
             trials: Default::default(),
-            #[cfg(all(feature = "xtx-sparse", not(feature = "kernel-tuning")))]
-            xtx: super::sparse::XtxSparse::new(gpu, xp_sparse)?,
+            #[cfg(not(feature = "kernel-tuning"))]
+            xtx: super::sparse::XtxSparse::new(gpu, xp_sparse, xtx_score.is_some())?,
             prep: [
                 gpu.kernel("attn_prep", kernels::ATTN_PREP, 32, &[0])?,
                 gpu.kernel("attn_prep", kernels::ATTN_PREP, 32, &[1])?,
             ],
             score: gpu.kernel("attn_score", kernels::ATTN_SCORE, 32, &[])?,
+            xtx_score,
             score_win: [
                 gpu.kernel("attn_score_win", kernels::ATTN_SCORE_WIN, 32, &[1])?,
                 gpu.kernel("attn_score_win", kernels::ATTN_SCORE_WIN, 32, &[2])?,
@@ -204,6 +208,15 @@ impl AttnKernels {
         };
         if win {
             assert!((1..=4).contains(&cols), "attn_score_win: 1..=4 columns");
+            if let Some(selected) = &self.xtx_score
+                && Self::xtx_score_grid(blocks, scan, iq, pooled)
+            {
+                return r.dispatch(
+                    &selected[cols as usize - 1],
+                    [scan.div_ceil(32), 1, 1],
+                    &args,
+                );
+            }
             let k = &self.score_win[cols as usize - 1];
             r.dispatch(k, [scan.div_ceil(64), 1, 1], &args);
         } else {

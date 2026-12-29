@@ -3,6 +3,37 @@
 Measurements and the history of every subsystem are in `TODO.md` and `TODO-history.md`; this file lists
 what changes for someone who uses the engine.
 
+## 0.5.0
+
+- The new [daily profile](docs/c102.md#daily-profile) supports one
+  sequence at 64K, 128K and 256K on the RX 7900 XTX. It keeps expert
+  weights on the GPU and uses automatic drafts. Try `--daily` with
+  the profile helper included in both Linux XTX bundles.
+- The [1M coding profile](docs/c102.md#1m-coding-profile) is experimental.
+  Use `xtx_profiles.py --ctx 1048576 --code` to inspect it. The helper
+  prints commands with `--command plan` or `--command serve`.
+- The profile verifies up to three MTP drafts, checks longer answer
+  matches before copying text and budgets an extra 156 MiB for expert
+  weights. The 128K default and the other profile commands are unchanged.
+- In development tests at 1,048,064 input tokens, median Python decode
+  went from 222.6 to 261.2 tok/s. English prose went from 198.6 to
+  220.9 tok/s. See [measurements and limitations](docs/c102.md#near-capacity-checks).
+- For [#33](https://github.com/Maggus407/Crimson/issues/33), the
+  [memory plan](docs/server.md#planning-for-512k-and-1m-on-smaller-hosts)
+  can admit a fixed Q8 history on tighter Vulkan host heaps. The system
+  RAM reserve stays at 4 GiB. This applies to two 512K slots or one
+  1M slot without parking. When there is room for a prompt checkpoint
+  per slot, the worker reserves the set before serving. With disk caching
+  enabled, both slots can share a single 4 MiB transfer buffer on a tight
+  heap. Both long windows remain experimental.
+  Incompatible explicit KV sweep layouts now fail before the server
+  listens. The plan also warns when it reduces parking capacity.
+- The Linux [disk cache](docs/server.md#conversations-on-disk) now supports
+  two slots. An orderly shutdown saves eligible histories separately.
+  A restore can run alongside a request on the other slot.
+- The README now links to the [experimental multi-GPU setup](research/multi-gpu/README.md)
+  for source builds. The standard XTX profiles use one GPU.
+
 ## 0.4.0
 
 - The Linux RX 7900 XTX bundles include [opt-in profiles](docs/c102.md)

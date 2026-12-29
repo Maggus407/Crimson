@@ -54,6 +54,15 @@ impl Drop for WorkerLifetime {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn release_pages(weights: &mut Arc<model::Weights>) {
+    if let Some(w) = Arc::get_mut(weights)
+        && let Err(e) = w.model.discard_resident_pages()
+    {
+        eprintln!("engine: cannot discard mapped pages: {e}");
+    }
+}
+
 /// Serves `rx` until every sender is gone. `eog` = the end-of-generation tokens, `special` = the
 /// control tokens for the draft shortlist, `loaded` mirrors whether the model sits in VRAM.
 pub fn run(
@@ -69,6 +78,13 @@ pub fn run(
     let mut weights = w;
     #[cfg(not(target_os = "linux"))]
     let weights = w;
+    // Disk identity touched every mapped page before the worker started.
+    // Drop those process mappings before allocating the host histories.
+    // The same read-only files stay open and the uploader uses read_at.
+    #[cfg(target_os = "linux")]
+    if opt.disk.is_some() {
+        release_pages(&mut weights);
+    }
     run_loop(&rx, opt.preload, stopped, |next| {
         let _unload = Unload(&loaded);
         let result = serve(&rx, next, &weights, &eog, &special, &opt, &loaded);
@@ -77,11 +93,7 @@ pub fn run(
             opt.load_refused.store(true, Ordering::Release);
         }
         #[cfg(target_os = "linux")]
-        if let Some(w) = Arc::get_mut(&mut weights)
-            && let Err(e) = w.model.discard_resident_pages()
-        {
-            eprintln!("engine: cannot discard mapped pages: {e}");
-        }
+        release_pages(&mut weights);
         result
     });
 }
@@ -199,7 +211,7 @@ fn session(
         opt.shutdown.load(Ordering::Acquire)
             || matches!(next.as_ref(), Some(Command::Gen(j)) if j.cancel.load(Ordering::Relaxed))
     })?;
-    let mut dec = match Decoder::with_seqs(
+    let mut dec = match Decoder::with_seqs_budget(
         g,
         &dw,
         opt.ctx,
@@ -210,6 +222,7 @@ fn session(
         setup.hot,
         opt.vision.is_some(),
         opt.seqs,
+        setup.mirror,
     ) {
         Ok(d) => d,
         Err(e) => {
@@ -259,12 +272,17 @@ fn session(
         && bulk
         && !opt.side_enabled()
         && opt.vision.is_none()
-        && opt.depth.drafts() == 2
+        && (opt.depth.drafts() == 2 || (Decoder::xtx_code() && opt.code_layout()))
     {
         result = dec
             .configure_expert_replica(&dw)
             .and_then(|_| dec.prepare_verification())
             .map_err(failure);
+    }
+    if result.is_ok()
+        && let Some(mirror) = setup.mirror
+    {
+        result = mirror.check_before_pin(g).map_err(failure);
     }
     let mut sess = Session::for_decoder(&dec);
     sess.set_park_budget(setup.park);

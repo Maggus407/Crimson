@@ -218,12 +218,37 @@ Images from earlier turns still count toward the context and the request body li
 
 Linux servers can save eligible conversations when releasing the GPU. This is
 **off by default**. Give a single trusted server its own local directory.
-For example, start the server with one sequence and speculative decoding.
+Use one or two slots with speculative decoding. This example starts a single slot.
 
 ```sh
 crimson server --offline --seqs 1 --spec 2 \
   --disk-cache "$HOME/.local/state/crimson/conversations" --disk-cache-gib 40
 ```
+
+With `--seqs 2`, each resident history has its own file. The server saves
+both eligible histories and any eligible parked ones on an orderly shutdown.
+After restart, either slot can accept either history. The server checks
+both resident prefixes and the parked ones before reading a file. It
+prefers an empty slot and never evicts a running request. Replacing an
+idle history with a disk entry requires enough room to park it. Without
+room, the normal request path can still compute the prompt.
+
+The host cache and disk quota have separate limits. Both slots share
+each limit. With Q8 and 523,775 saved tokens per slot, the two files
+use about 12.49 GiB with one checkpoint each and 13.11 GiB with six.
+A 13 GiB **disk** quota can evict the older history. Allow 16 GiB for
+the pair and extra free space for temporary files. These estimates use
+the [file format and index test](../crates/server/src/engine_worker/disk/tests.rs)
+with sparse payloads. Inspect the [two-slot memory plan](#planning-for-512k-and-1m-on-smaller-hosts)
+first. Switch off parking with `--park 0` if the two slots are sufficient.
+On a constrained heap, the fixed mirror can stream one saved prompt
+checkpoint per slot through a shared 4 MiB buffer.
+
+For two 512K slots, add `--disk-cache "$cache" --disk-cache-gib 16` to
+the [memory planning command](#planning-for-512k-and-1m-on-smaller-hosts)
+with a private directory as shown in the [restart check](#reproduce-a-two-slot-restart).
+Verify `disk_cache.mode` is `stream` and check disk space before removing
+`--print-plan`.
 
 Keep sending the full conversation after a restart. On a matching request the
 server compares the available RAM prefix with compatible disk checkpoints. It
@@ -259,8 +284,8 @@ additional reuse. An identical prompt still needs a final input token.
   compatibility. A different profile can coexist until quota eviction. Old
   versions are skipped. A SHA-256 checksum covers each 4 MiB block and its
   position. Use a trusted directory even with these integrity checks.
-* This mode requires a single sequence, MTP and the Linux file backend.
-  `--seqs 2`, `--spec 0`, a native checkpoint owner and H20 side mode
+* This mode requires MTP, one or two sequences and the Linux file backend.
+  Three or more slots, `--spec 0`, a native checkpoint owner and H20 side mode
   disable it. Strict prefill, private native checkpoint and side requests have
   separate policies. Text requests with active tools at temperature zero use
   strict prefill to match an empty session. They bypass disk restore and
@@ -283,6 +308,54 @@ A measured hit has `source=disk`, `reason=hit`, a positive `point` equal to
 file and a successful admission plan each measure something different.
 Cold prefill may round differently from a continued conversation. Compare
 restored output against the same uninterrupted continuation.
+
+#### Reproduce a two-slot restart
+
+Use a source build, the same local weights and an empty private directory
+on each new test. Select an unused loopback port. Start this server from
+the repository root and keep the same directory for all three launches.
+
+```sh
+cache=$(mktemp -d "$HOME/.crimson-pair.XXXXXXXX")
+target/release/crimson-server --offline --host 127.0.0.1 --port 8090 --preload \
+  --ctx 65536 --seqs 2 --kv q8 --spec 2 --margins 0.5,1 --park 0 \
+  --host-cache-budget 1 --disk-cache "$cache" --disk-cache-gib 1
+```
+
+In a second terminal, wait for the model to load before each step. Use
+a fresh path for `reference` outside the cache directory. Between steps,
+send SIGTERM to the test server, wait for it to exit, then rerun the
+server command above with the original `"$cache"`. Keep the executable
+unchanged.
+
+```sh
+reference="$(mktemp -d "$HOME/.crimson-reference.XXXXXXXX")/pair.json"
+python3 -IB tools/check_disk_pair.py prime "$reference"
+# Restart the server, then request the two histories in reverse order.
+python3 -IB tools/check_disk_pair.py restore "$reference"
+# Restart it again, then request both together.
+python3 -IB tools/check_disk_pair.py pair "$reference"
+```
+
+On an RX 7900 XTX with UD-IQ4_XS, each restart reused 9,152 of 9,153
+tokens in one conversation and 9,439 of 9,440 in the other. The check compares
+response digests, confirms distinct slots and verifies that the next identical
+requests use RAM. The concurrent step also requires paired decode rounds.
+We repeated the check with `--ctx 262144 --kv-hot 4096 --host-cache-budget 7`
+in place of the corresponding options above. The small GPU ring forces both
+prompts to use host KV. Both restarts returned the same output token IDs.
+
+A separate test build let these two 256K slots use the fixed mirror and
+capped the reported host heap at 9,472 MiB. Both slots used the same
+4 MiB transfer buffer. Across the regular and constrained 256K checks,
+all 3,072 output IDs from 24 responses matched the reference for their
+prompt. Production builds restrict the fixed mirror to two 512K slots
+or one 1M slot.
+
+The [engine test](../crates/engine/src/spec/session/disk/tests/pair.rs)
+uses two 32K slots with 4K Q8 rings and checks the first logits and
+generated IDs after a failed transfer in one slot. These short tests
+exercise the restore path. They do not measure two full 512K histories.
 
 ### Optional components
 
@@ -440,13 +513,99 @@ over the host planes. The server can fail to load if the extra buffers
 exceed the GPU budget. Do not combine `--kv-hot` with the test variable
 `KV_HOT`.
 
-At `--ctx 524288 --experimental-context --kv q8 --seqs 2` each sequence
-retains 524,288 positions. The two host KV allocations alone require
-11,968 MiB. Check `--print-plan` with the actual projector and n-gram table
-before loading. A larger `--kv-hot` ring applies to both sequences and can
-reduce the available prefill batch. On memory-constrained hosts, try
-`--park 0 --host-cache-budget 13` and check system RAM separately. The
-budget excludes the n-gram table, projector and other processes.
+#### Planning for 512K and 1M on smaller hosts
+
+Two 524,288-token slots and one 1,048,576-token slot each require a
+total of **11,968 MiB** of host KV in Q8. Reducing `--kv-hot` saves VRAM.
+The host copy still covers the full window.
+Start with `--kv-hot 65536` per slot. The 261,120-position ring
+reported for a different 1M setup exceeded the simulated device
+budget here with the BF16 projector. Plan larger rings on your own GPU.
+
+Run `--print-plan` with the same model, projector, device, slots and
+cache options as the server. Compare `need.host` with `snapshot.host.free`
+(the Vulkan host heap) and `need.ram` with `snapshot.ram` (available
+physical memory subject to cgroup limits). A machine can have room in
+one budget and fail the other. The plan includes reserves and peak
+scratch space. Driver usage varies, so the worker checks again at load.
+
+For example, to check a two-slot text configuration, use the following
+command with your local weights.
+
+```sh
+crimson server --offline --experimental-context --ctx 524288 --seqs 2 \
+  --kv q8 --kv-hot 65536 --spec 3 --shortlist 24576 --margins 0.5,1,2 \
+  --park 0 --host-cache-budget 13 --print-plan
+```
+
+For one 1M slot, replace `--ctx 524288 --seqs 2` with
+`--ctx 1048576 --seqs 1`. Include `--confirm-context 1048576` when
+serving. To check a projector, add `--mmproj /path/to/mmproj-BF16.gguf`
+and the same `--vision-reserve` you plan to use. To replay a budget
+without opening Vulkan, pass a [heap snapshot](rdna3-placement.md)
+to `--print-plan`.
+
+With manual placement, all experts in VRAM and `--park 0`, the planner
+can select `buffers.fixed_mirror` on a tight host heap.
+This path keeps at least **2 GiB** free on the separate Vulkan host heap
+and still allows **4 GiB** of physical RAM beyond the n-gram mapping,
+projector, KV and scratch requirements. Check `buffers.host_heap_keep`
+and `buffers.system_keep`. The worker checks both limits before allocating
+the mirror and before pinning the n-gram table. A 32 GB machine can still
+have insufficient free RAM.
+
+When both budgets allow, the fixed mirror reserves **one prompt checkpoint
+per slot** at load time. Check `buffers.prompt_checkpoints`. If the full
+set does not fit, the worker can still serve without checkpoints. Expect
+repeated or edited prompts to require more prefill in that case.
+
+We replayed the [small-host report in #33](https://github.com/Maggus407/Crimson/issues/33#issuecomment-8163767478)
+with an offline snapshot of 15,950 MiB free on the host heap and 30 GiB
+of available RAM. These figures use UD-IQ4_XS with its bundled n-gram table,
+a 65,536-position GPU ring per slot, the settings above and a 2,048-token
+prefill chunk with an 8,192-token expert batch. Vision uses the BF16
+projector and a 1,024 MiB device reserve. Values are rounded up to MiB.
+The last two columns include a prompt checkpoint for each slot. This
+table assumes disk persistence is off.
+
+| Window × slots | Projector | Original heap | Minimum heap | Heap with checkpoints | System RAM with checkpoints |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 524,288 × 2 | Off | 16,064 | 14,016 | 14,143 | 27,433 |
+| 524,288 × 2 | On | 17,144 | 15,096 | 15,222 | 28,896 |
+| 1,048,576 × 1 | Off | 16,064 | 14,016 | 14,080 | 27,242 |
+| 1,048,576 × 1 | On | 17,144 | 15,096 | 15,159 | 28,705 |
+
+With [disk persistence](#conversations-on-disk), the fixed mirror needs
+an additional **4 MiB** of both heap and system RAM in the last two
+columns. The buffer is shared between slots. With the BF16 projector
+and two 512K slots, the offline plan needs **15,226 MiB** of host heap
+and **28,900 MiB** of system RAM. Include the disk flags in the plan.
+Check for `disk_cache.mode=stream`, one point and 4,194,304 bytes of
+staging. If the full checkpoint set and the transfer block cannot fit,
+`miss_budget` means inference can still run without disk reuse.
+
+On an XTX with a larger host, a test build limited the reported heap
+to exercise the fixed mirror. Both full-size text layouts without
+checkpoints matched all 640 output tokens per layout against v0.4.0
+on short requests. We also exercised the checkpoint path at reduced
+capacity with text and BF16 images. Both the single- and dual-slot
+checks matched all 648 output IDs per layout, including repeated
+prompts. These tests cover allocation and reuse. Stability on a
+physical 32 GB machine still needs verification.
+
+A larger n-gram table increases RAM use. Check `buffers.host_warning`
+and `buffers.park_target` when requesting parking. Parked KV, checkpoints
+and active KV share `--host-cache-budget`. The n-gram table and projector
+use additional memory. A 20 GiB budget cannot provide a full 16 GiB
+shelf alongside an 11,968 MiB mirror. Start with `--park 0` if the
+resident slots are sufficient.
+
+For two slots or a projector, start with plain tiered prefill in a clean
+environment. The explicit KV sweep profiles in [the XTX guide](c102.md)
+require one text slot. In builds with KV sweep support, incompatible
+explicit page counts or slot settings now fail during startup, including
+lazy loading. A pinned sweep with no explicit page count or overlay can
+still fall back.
 
 ### Prefill chunk size
 

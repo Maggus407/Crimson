@@ -146,36 +146,88 @@ fn r05_live_wins_and_quota_reapplied_before_use() {
     assert!(d.names().unwrap().is_empty());
 }
 
+fn q8_payload(n: u32, points: usize) -> u64 {
+    use engine::attn::AttnCache;
+    use engine::decode::{N_LAYER, is_attn};
+    let caches = (0..N_LAYER).filter(|&i| is_attn(i)).count() + 1;
+    let planes = AttnCache::host_bytes(n, true) + u64::from(n / 4) * 256;
+    caches as u64 * planes + checkpoint_capacity(1) / CKPT_SLOTS as u64 * points as u64
+}
+
+// Use the real header, logical length and mtime. The index never reads the sparse payload.
+fn sparse_entry(d: &Directory, s: &Stored, used: SystemTime) -> u64 {
+    let payload = q8_payload(s.tokens.len() as u32, s.points.len());
+    let (head, h, size) = format::encode(KEY, s, payload).unwrap();
+    let mut f = d
+        .create(&store::filename(h, "part"), head.len() as u64)
+        .unwrap();
+    f.file.write_all(&head).unwrap();
+    f.file.set_len(size).unwrap();
+    f.publish(&store::filename(h, "conv"), size, used).unwrap();
+    size
+}
+
+#[test]
+fn long_window_index_keeps_each_history_until_quota_excludes_it() {
+    for (ctx, seats) in [(524288u32, 2u32), (1048576, 1)] {
+        for count in [1, engine::decode::DISK_POINTS] {
+            let t = Temp::new();
+            let d = t.open();
+            let now = SystemTime::now();
+            // Leave room for the final prompt token and 512 output tokens.
+            let n = ctx - 513;
+            let mut total = 0;
+            for id in 1..=seats {
+                let mut s = conv(id);
+                s.tokens.resize(n as usize, id);
+                s.np = n as usize;
+                s.points = (0..count).rev().map(|k| n - 4096 * k as u32).collect();
+                let size = sparse_entry(&d, &s, now + Duration::from_secs(id.into()));
+                assert!(size > u32::MAX as u64);
+                total += size;
+            }
+            assert!(total < 16 * CAP);
+            assert_eq!(total > 13 * CAP, seats == 2 && count == 6);
+            for quota in [16 * CAP, total, 13 * CAP, total - 1] {
+                let mut index = Index::scan(&d, quota, KEY).unwrap();
+                for id in (1..=seats).rev() {
+                    let ids = vec![id; n as usize + 1];
+                    let hit = index.best(&d, KEY, &ids, 0, |n, k| Some(q8_payload(n, k)));
+                    if id == 1 && quota < total {
+                        assert!(hit.is_none());
+                    } else {
+                        let hit = hit.unwrap();
+                        assert_eq!(hit.point, n);
+                        assert_eq!(hit.head.stored.tokens, ids[..n as usize]);
+                    }
+                }
+                assert!(!index.invalid);
+            }
+        }
+    }
+}
+
 #[test]
 fn r06_score_all_eligible_candidates() {
-    // Sparse extents exercise true physical format lengths without allocating the payload.
     let t = Temp::new();
     let d = t.open();
-    let bytes = |n: u32, k: usize| 12672 * u64::from(n) + 66213888 * k as u64;
     for points in [vec![8192, 9000, 11000, 240000], vec![4096, 8000, 16384]] {
         let n = *points.last().unwrap();
         let mut s = conv(3);
         s.tokens = vec![2; n as usize];
         s.tokens[..points[0] as usize].fill(1);
         s.points = points;
-        let (head, h, size) = format::encode(KEY, &s, bytes(n, s.points.len())).unwrap();
-        let name = store::filename(h, "conv");
-        let mut f = d
-            .create(&store::filename(h, "part"), head.len() as u64)
-            .unwrap();
-        f.file.write_all(&head).unwrap();
-        f.file.set_len(size).unwrap();
-        f.publish(&name, size, SystemTime::now()).unwrap();
+        sparse_entry(&d, &s, SystemTime::now());
     }
     let mut i = Index::scan(&d, 8 * CAP, KEY).unwrap();
     assert_eq!(
-        i.best(&d, KEY, &[1; 9000], 0, |n, k| Some(bytes(n, k)))
+        i.best(&d, KEY, &[1; 9000], 0, |n, k| Some(q8_payload(n, k)))
             .unwrap()
             .point,
         4096
     );
     assert!(
-        i.best(&d, KEY, &[1; 9000], 3900, |n, k| Some(bytes(n, k)))
+        i.best(&d, KEY, &[1; 9000], 3900, |n, k| Some(q8_payload(n, k)))
             .is_none()
     );
 }
@@ -245,9 +297,13 @@ fn cli_limits_and_unsupported_combinations() {
     assert!(!check(&["--disk-cache"]));
     let mut o = Options::serving();
     assert!(unsupported(&o, true).is_some());
+    assert!(unsupported(&o, false).is_none());
     o.seqs = 2;
+    assert!(unsupported(&o, false).is_none());
+    assert!(unsupported(&o, true).is_some());
+    o.seqs = 3;
     assert!(unsupported(&o, false).is_some());
-    o.seqs = 1;
+    o.seqs = 2;
     o.depth = engine::spec::Depth::Off;
     assert!(unsupported(&o, false).is_some());
 }

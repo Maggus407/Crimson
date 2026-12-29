@@ -58,6 +58,10 @@ pub(super) fn suffix(host: usize, n: u64) -> Option<&'static [[u64; 4]]> {
         (7, 568) => mask!(7, 568),
         (8, 568) => mask!(8, 568),
         (9, 568) => mask!(9, 568),
+        (6, 664) => mask!(6, 664),
+        (7, 664) => mask!(7, 664),
+        (8, 664) => mask!(8, 664),
+        (9, 664) => mask!(9, 664),
         _ => None,
     }
 }
@@ -70,7 +74,7 @@ mod tests {
     fn check<const H: usize>() {
         assert_eq!(ranked::<H>(0, SLOTS), selection::masks(H).unwrap());
         let mut last = [[0u64; 4]; H];
-        for n in [183u64, 255, 287, 464, 568] {
+        for n in [183u64, 255, 287, 464, 568, 664] {
             if H < 6 && !matches!(n, 183 | 287) {
                 assert!(suffix(H, n).is_none());
                 continue;

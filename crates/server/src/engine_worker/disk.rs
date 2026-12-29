@@ -39,8 +39,8 @@ pub(crate) struct Disk {
 pub(crate) fn unsupported(opt: &Options, native: bool) -> Option<&'static str> {
     if native {
         Some("native checkpoints own persistence")
-    } else if opt.seqs != 1 {
-        Some("requires --seqs 1")
+    } else if !matches!(opt.seqs, 1 | 2) {
+        Some("requires --seqs 1 or 2")
     } else if opt.depth.drafts() == 0 {
         Some("requires speculation")
     } else if opt.side_enabled() {
@@ -167,6 +167,7 @@ pub(super) fn restore(
     shop: &mut Shop<'_, '_, '_>,
     req: &GenRequest,
     rows: &[crate::tower::Rows],
+    beside: Option<&engine::spec::Gen<'_>>,
 ) -> gpu::Result<Option<Value>> {
     let Some(disk) = &shop.opt.disk else {
         return Ok(None);
@@ -201,6 +202,13 @@ pub(super) fn restore(
     }
     let start = Instant::now();
     let ident = engine::spec::identity(&req.prompt, &crate::tower::cells(&req.images, rows));
+    // Gen::start_beside normally books this state just after restore.
+    // Import can switch seats first, so publish the active position now.
+    if let Some(first) = beside
+        && shop.dec.seq_active() == first.seq()
+    {
+        first.book(shop.sess);
+    }
     let have = shop.sess.reach(shop.dec, &ident);
     if req.prompt.len() < MIN {
         return Ok(Some(skip("short", have)));
@@ -220,11 +228,14 @@ pub(super) fn restore(
     let open = start.elapsed().as_secs_f64();
     let room = shop.dec.disk_room()?;
     let t = Instant::now();
-    let result = shop
-        .sess
-        .disk_restore(shop.dec, &c.head.stored, c.point, shop.park, |b| {
-            c.blocks.get(&mut c.file, b)
-        })?;
+    let result = shop.sess.disk_restore_beside(
+        shop.dec,
+        &c.head.stored,
+        c.point,
+        shop.park,
+        beside.map(|first| first.seq()),
+        |b| c.blocks.get(&mut c.file, b),
+    )?;
     let transfer_s = t.elapsed().as_secs_f64();
     let (reason, point, stage, slots) = match result {
         DiskImport::Hit {
@@ -269,7 +280,7 @@ impl Save {
     }
 }
 
-/// Reserve timestamps as one range. The most recent session is visited first.
+/// Reserve a timestamp for every history before visiting either seat.
 pub(super) fn save(disk: &Disk, dec: &mut Decoder, sess: &mut Session) -> Result<(), Failure> {
     if !disk.mappings.iter().all(|m| m.unchanged()) {
         eprintln!("engine: disk cache: weights changed during service, skipping export");
@@ -284,21 +295,20 @@ pub(super) fn save(disk: &Disk, dec: &mut Decoder, sess: &mut Session) -> Result
     else {
         return Ok(());
     };
-    let Ok(top) = index.reserve_times(sess.parked() + 1) else {
+    let Ok(top) = index.reserve_times(sess.parked() + dec.seq_count()) else {
         return Ok(());
     };
-    for rank in 0..=sess.parked() {
+    sess.disk_visit(dec, |sess, dec, rank| {
         let start = Instant::now();
-        if let Some(s) = sess.disk_live(dec, MIN).map_err(failure)?
+        if let Some(s) = sess.disk_live(dec, MIN)?
             && let Some(payload) = dec.disk_bytes(s.tokens.len() as u32, s.points.len())
         {
             let used = top - Duration::from_millis(rank as u64);
-            let room = dec.disk_room().map_err(failure)?;
+            let room = dec.disk_room()?;
             let save = index
                 .save(&disk.dir, disk.max, *key, &s, payload, used, |sink| {
                     sess.disk_export(dec, &s, sink)
-                })
-                .map_err(failure)?;
+                })?;
             eprintln!(
                 "engine: disk cache: {}",
                 json!({"event":"export","rank":rank,"reason":save.reason,
@@ -308,7 +318,7 @@ pub(super) fn save(disk: &Disk, dec: &mut Decoder, sess: &mut Session) -> Result
                 "total_s":start.elapsed().as_secs_f64()})
             );
         } else if sess.prefix_geometry().0 >= MIN {
-            let room = dec.disk_room().map_err(failure)?;
+            let room = dec.disk_room()?;
             let minimum = checkpoint_capacity(1) / CKPT_SLOTS as u64 + DISK_BLOCK;
             let reason = if room < minimum && dec.checkpoints().is_empty() {
                 "save_skipped_budget"
@@ -321,11 +331,8 @@ pub(super) fn save(disk: &Disk, dec: &mut Decoder, sess: &mut Session) -> Result
                 "reason":reason,"available":room,"minimum":minimum,"transferred":0})
             );
         }
-        if !sess.disk_next_parked(dec).map_err(failure)? {
-            break;
-        }
-    }
-    Ok(())
+        Ok(())
+    }).map_err(failure)
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Request-local checkpoint reservations for expert prefill batches.
+//! Request-local checkpoint reservations for prompts, expert batches and generation.
 use super::*;
 
 // A tight host budget can run out before the physical checkpoint table
@@ -12,7 +12,7 @@ fn pair_target(budget: Option<u64>, resident: u64) -> usize {
 }
 
 /// The checkpoint that makes room for one at `len` when the slots are full.
-pub(super) fn replaced(dec: &Decoder, len: usize, keep: &[usize]) -> Option<u32> {
+fn replaced(dec: &Decoder, len: usize, keep: &[usize]) -> Option<u32> {
     let l = dec.checkpoints();
     if l.contains(&(len as u32)) {
         return None;
@@ -29,6 +29,43 @@ pub(super) fn replaced(dec: &Decoder, len: usize, keep: &[usize]) -> Option<u32>
     shelf::checkpoint_victim(&l, |p| keep.contains(&(p as usize))).map(|i| l[i])
 }
 
+/// [`Decoder::checkpoint`] with the bookkeeping; a checkpoint that finds no host memory is skipped.
+/// When the slots are full, the checkpoint whose loss joins the two smallest neighbouring gaps makes
+/// room — but never one in `keep` (the end of this request's prompt, the most likely place for the next
+/// request to resume, and since DC9 the ends of the two prompts before and the end of the system
+/// message) and never the newest.
+pub(in crate::spec) fn checkpoint(
+    dec: &mut Decoder,
+    st: &mut Stats,
+    len: usize,
+    mtp_tok: Option<u32>,
+    keep: &[usize],
+) -> Result<()> {
+    if dec.prompt_only {
+        // Intermediate cuts still have to settle pending decoder steps.
+        return dec.settle(len as u32, mtp_tok);
+    }
+    let replace = replaced(dec, len, keep);
+    allow_host_refusal(take_checkpoint(dec, st, len, mtp_tok, replace))?;
+    Ok(())
+}
+
+/// Replace only this seat's prior prompt, after its last possible restore.
+/// Generation and in-batch checkpoints must leave the prompt intact.
+pub(in crate::spec) fn prompt_checkpoint(
+    dec: &mut Decoder,
+    st: &mut Stats,
+    len: usize,
+    tok: Option<u32>,
+    keep: &[usize],
+) -> Result<()> {
+    if !dec.prompt_only {
+        return checkpoint(dec, st, len, tok, keep);
+    }
+    dec.checkpoint_trim(0, true);
+    take_checkpoint(dec, st, len, tok, None)
+}
+
 /// [`checkpoint`] for a position inside the expert batch that is decoded next
 /// ([`Decoder::checkpoint_ahead`]).
 pub(in crate::spec) fn checkpoint_ahead(
@@ -38,6 +75,9 @@ pub(in crate::spec) fn checkpoint_ahead(
     mtp: bool,
     keep: &[usize],
 ) -> Result<()> {
+    if dec.prompt_only {
+        return Ok(());
+    }
     if let Some(l) = replaced(dec, len, keep) {
         dec.checkpoint_drop(l);
     }

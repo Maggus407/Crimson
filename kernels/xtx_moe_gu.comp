@@ -1,0 +1,70 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "wbuf.glsl"
+
+// Resident IQ4_XS router hits. A group owns 16 hidden positions of a
+// single slot. The two waves visit even and odd rows, first the gate,
+// then the up matrix. They share inputs, the codebook and the epilogue.
+// The ordered 32-lane sums and their final addition match mvr_iq4_xs.
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t gate;
+    uint64_t up;
+    uint64_t x;
+    uint64_t h;
+    uint64_t ids;
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer X { vec4 v[]; };
+const float KV[16] = float[16](-127., -104., -83., -65., -49., -35., -22., -10.,
+                               1., 13., 25., 38., 53., 69., 89., 113.);
+shared float sums[32];
+shared float lut[16];
+
+float project(uint64_t a, uint ib, vec4 v[8]) {
+    W64 w = W64(a);
+    uvec2 header = w.v[0];
+    uvec4 q = uvec4(w.v[1u + 2u * ib], w.v[2u + 2u * ib]);
+    uint scale = ((header.y >> (4u * ib)) & 15u) | (((header.x >> (16u + 2u * ib)) & 3u) << 4u);
+    float d = unpackHalf2x16(header.x).x * float(int(scale) - 32);
+    float z = 0.0;
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        vec4 lo, hi;
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            uint a8 = q[j] >> (8u * k);
+            lo[k] = lut[a8 & 15u];
+            hi[k] = lut[(a8 >> 4u) & 15u];
+        }
+        z += dot(lo, v[j]) + dot(hi, v[j + 4u]);
+    }
+    z *= d;
+    [[unroll]] for (uint r = 16u; r > 0u; r >>= 1u) z += subgroupShuffleXor(z, r);
+    return z + subgroupShuffleXor(z, 32u);
+}
+
+void main() {
+    uint t = gl_LocalInvocationIndex, lane = t & 63u, wave = t >> 6u;
+    uint slot = gl_WorkGroupID.y, row0 = gl_WorkGroupID.x * 16u;
+    uint expert = U32Buf(p.ids).v[slot];
+    X input_x = X(p.x + uint64_t((slot / 8u) * 8192u));
+    vec4 xr[8];
+    [[unroll]] for (uint j = 0u; j < 8u; j++) xr[j] = input_x.v[8u * lane + j];
+    if (t < 16u) lut[t] = KV[t];
+    barrier();
+
+    // 8 super-blocks of 136 bytes per row, 512 rows per expert.
+    uint base = (expert * 512u + row0) * 1088u + (lane >> 3u) * 136u;
+    for (uint i = 0u; i < 16u; i++) {
+        uint j = wave + i * 2u;
+        uint row = j % 16u, side = j / 16u;
+        uint64_t addr = side == 0u ? p.gate : p.up;
+        float z = project(addr + uint64_t(base + row * 1088u), lane & 7u, xr);
+        if (lane == 0u) sums[2u * row + side] = z;
+    }
+    barrier();
+    if (t < 16u) {
+        float g = sums[2u * t], u = sums[2u * t + 1u];
+        F32Buf(p.h).v[slot * 512u + row0 + t] = g / (1.0 + exp(-g)) * u;
+    }
+}

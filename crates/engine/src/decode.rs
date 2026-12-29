@@ -189,6 +189,10 @@ pub struct Decoder<'g> {
     /// Cells in the idle payload still identical to the active sequence.
     packed_prefix: u32,
     host_cache: HostCacheMemory,
+    /// Constrained heap with one preallocated prompt checkpoint per seat.
+    pub(crate) prompt_only: bool,
+    fixed_stage: Option<Buffer>,
+    fixed_heap_keep: u64,
     /// Host memory that parking leaves free ([`Decoder::set_park_keep`]).
     park_keep: u64,
     /// Tiered cache: what host memory and the rings hold, trunk caches and MTP cache.
@@ -365,12 +369,11 @@ impl<'g> Decoder<'g> {
             wide.destroy(g);
         }
         g.free(self.wscratch.buffer);
-        for s in self.slots.drain(..) {
-            g.free(s.buf);
-        }
-        for b in self.slot_free.drain(..) {
-            g.free(b);
-        }
+        self.slots.drain(..).for_each(|s| g.free(s.buf));
+        self.slot_free
+            .drain(..)
+            .chain(self.fixed_stage.take())
+            .for_each(|b| g.free(b));
         if let Some(sl) = self.short.take() {
             sl.head.destroy(g);
             g.free(sl.map);

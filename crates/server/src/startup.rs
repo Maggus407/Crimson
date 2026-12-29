@@ -113,6 +113,18 @@ fn start_app(
         return None;
     }
     let vision = flags.images(&mut opt);
+    // Keep --print-plan's structured refusal. A lazy server must surface the
+    // same configuration error before accepting its first HTTP request.
+    if !flag("--print-plan") {
+        engine::decode::Decoder::check_sweep_layout(
+            opt.ctx,
+            opt.hot,
+            opt.kv_q8,
+            opt.seqs,
+            opt.vision.is_some(),
+        )
+        .unwrap_or_else(|e| die(e.to_string()));
+    }
     if shutdown.load(Ordering::Acquire) {
         return None;
     }

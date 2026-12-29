@@ -107,7 +107,14 @@ impl<'a> Gen<'a> {
             self.region = pol.track(self.region, &self.seq[self.index.len()..]);
             self.index.feed(&self.seq[self.index.len()..]);
             let kmin = pol.min_k[self.region as usize]?;
-            self.index.propose(r.bridge_cap).filter(|p| p.k >= kmin)
+            self.index
+                .propose(r.bridge_cap)
+                .filter(|p| p.k >= kmin)
+                .filter(|p| {
+                    !self.long_answers
+                        || self.region != suffix::Region::Answer
+                        || self.index.confirm_answer_match(p.k)
+                })
         });
         r.dpol = cfg
             .suffix

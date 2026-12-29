@@ -4,12 +4,13 @@
 
 ## Decode speed and prompt length
 
-See the [0.4.0 XTX profiles](c102.md) for paired measurements with up to
-one million input tokens, including time to first token, the number of
-generated tokens and the memory layout used in each test.
+The [XTX profile guide](c102.md) compares the original profiles, the
+[64K to 256K daily profile](c102.md#daily-measurements) and the
+[1M coding profile](c102.md#1m-coding-profile). It separates cold
+prompts from [prefix reuse](c102.md#reusing-a-long-prefix).
 
-The [README tables](../README.md#performance) group results by where the model
-weights live. Crimson defaults to 131,072 positions. With the expert weights on
+The [README tables](../README.md#performance) show window capacity
+and actual input length. Crimson defaults to 131,072 positions. With the expert weights on
 the GPU, a user can get fast decode even when there is too little free VRAM
 for the largest prefill batch. Putting expert weights in system RAM frees GPU
 memory for prompt processing. During generation the GPU then has to fetch
@@ -41,7 +42,7 @@ temperature 1, top-p 0.95 and top-k 20. The answers were 512 tokens each.
 
 The two 128K launches ran the prompts in opposite orders. The server selected
 different chunk sizes after checking the available memory at load time. The
-README shows the 2,048-token run. Neither 128K launch had room for the full
+two launches used smaller batches than the current README. Neither could fit the full
 8,192-token batch. Check the loaded server's `prefill_chunk_tokens`,
 `prefill_batch_tokens` and `xtx_prefill` in the model metadata.
 
@@ -51,15 +52,17 @@ window size among these settings. All six profiles produced the same output
 text hashes, draft counts, accepted draft counts and round counts for each
 prompt and seed. Each profile was measured in a separate process.
 
-The 128K and 256K README results used high clocks. To reproduce the 256K
-placement, use `--ctx 262144 --kv q8 --kv-hot 61440` with no host expert layers.
-The 249,978-token test measured prefill and first output on the first cold
-request. The decode median covers all five replies, including four requests
-that reused 249,977 prompt tokens.
+The December 19 measurements above used two drafts. To reproduce the
+earlier 256K placement, use `--ctx 262144 --kv q8 --kv-hot 61440` with
+no host expert layers. The old 249,978-token test measured prefill
+and first output on the first cold request. Its decode median covered
+all five replies, including four requests that reused 249,977 prompt
+tokens. The [daily comparison](c102.md#daily-measurements) uses a
+106,496-position ring at 256K. See the [warm tests](c102.md#reusing-a-long-prefix)
+for a separate measurement of repeated prompts.
 
-For Reasoning, Copy, Code guide and Source code, first output is the server's
-time to the first token. The remaining rows use the time to the first visible
-text at the client. Both measures exclude model loading.
+Server time to first token and client time to first visible text both
+exclude model loading. They can differ when a request includes reasoning.
 
 ## Long-context expert placement
 

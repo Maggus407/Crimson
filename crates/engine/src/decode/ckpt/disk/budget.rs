@@ -36,8 +36,49 @@ pub fn disk_budget(room: u64, wanted: usize, import: bool) -> DiskBudget {
     DiskBudget::default()
 }
 
+/// A file written under a larger budget may offer six checkpoints. Leave
+/// the second history its share and the block it will need for its read.
+pub(super) fn import_points(cache: &HostCacheMemory, seats: usize) -> usize {
+    let Some(limit) = cache.budget_bytes.filter(|_| seats == 2) else {
+        return DISK_POINTS;
+    };
+    let pair = checkpoint_capacity(2) / CKPT_SLOTS as u64;
+    let left = limit
+        .saturating_sub(cache.resident_kv_bytes)
+        .saturating_sub(DISK_BLOCK);
+    // The usual live budget check still decides if even one point fits.
+    (left / pair).clamp(1, DISK_POINTS as u64) as usize
+}
+
+#[test]
+fn import_leaves_room_for_the_other_slot() {
+    let kv = 11968 << 20;
+    let mut h = HostCacheMemory::new(kv);
+    assert_eq!(import_points(&h, 2), DISK_POINTS);
+    h.budget_bytes = Some(12 << 30);
+    assert_eq!(import_points(&h, 2), 2);
+    assert_eq!(import_points(&h, 1), DISK_POINTS);
+    h.budget_bytes = Some(13 << 30);
+    assert_eq!(import_points(&h, 2), DISK_POINTS);
+    h.budget_bytes = Some(kv + checkpoint_capacity(2) / CKPT_SLOTS as u64 + DISK_BLOCK);
+    assert_eq!(import_points(&h, 2), 1);
+}
+
 impl Decoder<'_> {
     pub fn disk_room(&self) -> Result<u64> {
+        if self.fixed_heap_keep != 0 {
+            let Some(stage) = &self.fixed_stage else {
+                return Ok(0);
+            };
+            if self.gpu.budget(Heap::Host)?.free() < self.fixed_heap_keep
+                || gpu::placement_ram().unwrap_or_default() < HOST_KEEP
+            {
+                return Ok(0);
+            }
+            // Only already allocated storage can be used. Expose one
+            // checkpoint at most, even if both seats are still empty.
+            return Ok(stage.size + self.slot_free.last().map_or(0, |b| b.size));
+        }
         let h = self.host_cache_memory();
         let spare = h.free_checkpoint_bytes + h.spare_kv_bytes;
         let heap = self
@@ -100,13 +141,30 @@ impl Decoder<'_> {
     }
 
     pub(super) fn disk_stage(&mut self, size: u64) -> Result<Option<Buffer>> {
+        if self.fixed_heap_keep != 0 {
+            return Ok(if size == DISK_BLOCK && size <= self.disk_room()? {
+                self.fixed_stage.take()
+            } else {
+                None
+            });
+        }
         self.disk_buffer(size)
+    }
+
+    pub(super) fn disk_return(&mut self, buf: Buffer) {
+        if self.fixed_heap_keep != 0 {
+            debug_assert!(self.fixed_stage.is_none());
+            self.fixed_stage = Some(buf);
+        } else {
+            self.free_cache(buf);
+        }
     }
 
     pub(super) fn disk_reserve(&mut self, lens: &[u32], reserved: &mut Vec<Slot>) -> Result<bool> {
         for &len in lens {
             let buf = match self.slot_free.pop() {
                 Some(b) => b,
+                None if self.fixed_heap_keep != 0 => return Ok(false),
                 None => {
                     let n = self.checkpoint_bytes();
                     let Some(b) = self.disk_buffer(n)? else {

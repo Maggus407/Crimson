@@ -34,6 +34,27 @@ impl<'g> Decoder<'g> {
         vision: bool,
         seqs: usize,
     ) -> Result<Decoder<'g>> {
+        Self::with_seqs_budget(
+            gpu, w, ctx, eps, rope_base, timed, kv_q8, hot, vision, seqs, None,
+        )
+    }
+
+    /// Use the optional fixed-mirror admission from the server's live
+    /// placement recheck. All ordinary constructors retain HOST_KEEP.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_seqs_budget(
+        gpu: &'g Gpu,
+        w: &DeviceWeights,
+        ctx: u32,
+        eps: f32,
+        rope_base: f32,
+        timed: bool,
+        kv_q8: bool,
+        hot: u32,
+        vision: bool,
+        seqs: usize,
+        mirror: Option<crate::budget::MirrorBudget>,
+    ) -> Result<Decoder<'g>> {
         Self::with_layers(
             gpu,
             w,
@@ -46,6 +67,7 @@ impl<'g> Decoder<'g> {
             vision,
             seqs,
             0..N_LAYER,
+            mirror,
         )
     }
 
@@ -62,6 +84,7 @@ impl<'g> Decoder<'g> {
         vision: bool,
         seqs: usize,
         span: std::ops::Range<usize>,
+        mirror: Option<crate::budget::MirrorBudget>,
     ) -> Result<Decoder<'g>> {
         check_layout(ctx, hot, kv_q8, seqs)?;
         if seqs > 2 && vision {
@@ -92,11 +115,12 @@ impl<'g> Decoder<'g> {
         let kv_slots = crate::attn::seq_slots(ctx, hot, seqs);
         if hot < ctx {
             attn.set_hot(gpu, hot, kv_slots)?;
-            gpu.check_budget(
-                Heap::Host,
-                resident_host_bytes(ctx, hot, kv_q8, seqs),
-                HOST_KEEP,
-            )?;
+            let bytes = resident_host_bytes(ctx, hot, kv_q8, seqs);
+            if let Some(budget) = mirror {
+                budget.check(gpu, bytes, vision, seqs)?;
+            } else {
+                gpu.check_budget(Heap::Host, bytes, HOST_KEEP)?;
+            }
         }
         let k = Kernels {
             mv: MatVec::new(gpu)?,
@@ -269,6 +293,9 @@ impl<'g> Decoder<'g> {
             host_cache: HostCacheMemory::new(
                 hosts.iter().map(|b| b.size).sum::<u64>() * seqs as u64,
             ),
+            prompt_only: mirror.is_some_and(|m| m.checkpoints != 0),
+            fixed_stage: None,
+            fixed_heap_keep: mirror.map_or(0, |m| m.heap_floor),
             hosts: hosts.commit(),
             host_spare: Vec::new(),
             packed_spare: Vec::new(),
@@ -334,6 +361,28 @@ impl<'g> Decoder<'g> {
             pair_idle: Vec::new(),
             step_first: None,
         };
-        pending::initialize(d, seqs)
+        let d = pending::initialize(d, seqs)?;
+        let Some(m) = mirror else { return Ok(d) };
+        let mut d = Pending::new(d, Decoder::destroy);
+        d.host_cache.budget_bytes =
+            Some(d.host_cache.resident_kv_bytes + m.checkpoints + m.staging);
+        if d.prompt_only {
+            let size = d.checkpoint_bytes();
+            if size * seqs as u64 != m.checkpoints {
+                return Err(gpu::Error::Missing(
+                    "prompt checkpoint layout changed".into(),
+                ));
+            }
+            // These fixed buffers are included in both load peaks. Any
+            // further allocations retain the ordinary HOST_KEEP checks.
+            for _ in 0..seqs {
+                let buf = d.cache_buffer(size)?;
+                d.slot_free.push(buf);
+            }
+            if m.staging != 0 {
+                d.fixed_stage = Some(d.cache_buffer(m.staging)?);
+            }
+        }
+        Ok(d.commit())
     }
 }
