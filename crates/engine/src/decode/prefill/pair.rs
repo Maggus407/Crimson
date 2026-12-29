@@ -163,7 +163,13 @@ impl Pair {
     /// `None` with `PF_ATTN_PAIR=0`, `PF_ATTN_WMMA=1` or in exact mode. `hot` as for [`Prefill::new`].
     pub(super) fn new(gpu: &Gpu, ctx: u32, hot: u32, xn32: u64) -> Result<Option<Pair>> {
         let is = |n: &str, v: &str| std::env::var(n).is_ok_and(|x| x == v);
-        if is("PF_ATTN_PAIR", "0") || is("PF_ATTN_WMMA", "1") || is("PF_EXACT", "1") {
+        // `pf_attn_pair` and `pf_attn_independent` disagree with `attn_sparse` on the Windows
+        // AMD driver (and are slower there); `PF_ATTN_PAIR=1` still forces them for tests.
+        if is("PF_ATTN_PAIR", "0")
+            || (cfg!(windows) && !is("PF_ATTN_PAIR", "1"))
+            || is("PF_ATTN_WMMA", "1")
+            || is("PF_EXACT", "1")
+        {
             return Ok(None);
         }
         let words = union_words(ctx);
