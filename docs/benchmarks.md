@@ -68,32 +68,52 @@ exclude model loading. They can differ when a request includes reasoning.
 
 On Windows 11, `crimson-server.exe` uses the AMD proprietary Vulkan driver with
 cooperative-matrix prefill instead of Mesa RADV. On one RX 7900 XTX (eGPU,
-PCIe 4.0 x4), driver 26.12.1, `--ctx 131072`, the README protocol
-(`copy,long,reason`, five cold seeds) measured decode 280 / 251 / 253 tok/s
-against the Linux 128K row's 285.3 / 323.5 / 301.4 tok/s, with prefill 3.3 to
-6.1k tok/s. Load took 9 to 19 s: weights 19.2 GiB, about 750 MiB free in the
-device budget, and the n-gram table locked into RAM 12 s after load.
+PCIe 4.0 x4), driver 26.12.1, the README protocol (`copy,long,reason`, five
+cold seeds, 512 output tokens) measured **prefill / decode** tok/s:
 
-GPU clocks are not pinned on Windows: in the idle power state the same run
-loses 10 to 18 % (copy 237, reason 214 tok/s); a short warm-up or the driver's
-high-performance clock setting restores it. `AMD_ENGINE_NO_WMMA=1` prefilled
-1,307 tokens at 306 tok/s against 1,590 tok/s cooperative.
+| OS | Window | Reasoning | Copy | Code guide |
+| --- | ---: | ---: | ---: | ---: |
+| Linux (README 128K table) | 128K | 3,700 / 301.4 | 5,211 / 285.3 | 5,143 / 323.5 |
+| Windows 11 | 128K | 3,633 / 257.8 | 5,493 / 280.6 | 6,259 / 251.6 |
+| Windows 11 | 256K | 3,579 / 252.4 | 5,284 / 265.2 | 5,887 / 282.0 |
 
-The solo XTX profile (12-column verifier, three drafts) measured
-278 / 252 / 246 tok/s against the two-draft default's 284 / 252 / 253 on copy,
-long and reason.
+The Windows 128K row used `--ctx 131072`; the 256K row used
+`--ctx 262144 --kv q8 --kv-hot 61440` with adaptive MTP. Load took 9 to 19 s:
+weights 19.2 GiB, about 750 MiB free in the device budget, and the n-gram table
+locked into RAM 12 s after load.
 
-On the 256K route (`--ctx 262144 --kv q8 --kv-hot 61440`, adaptive MTP) the
-same protocol measured decode 261 / 282 / 254 tok/s and prefill
-5.3k / 5.9k / 3.6k tok/s for copy, long and reason. Decode follows draft
-acceptance (70 % / 82 % / 66 % here); the tiered ring changes attention
-numerics enough that temperature-1 answers can differ from the 128K route.
+GPU clocks are not pinned on Windows:
 
-The Q8 paired prefill kernels are disabled by default on Windows (see
-[Windows](setup.md#windows)). With them forced (`PF_ATTN_PAIR=1`) a 2,624-token
-Q8 prefill against the step path measured KL mean 1.56e-1, worst 1.77, top-1
-115/128 and 636 tok/s; the default path measured 5.23e-3, 9.53e-2, 127/128 and
-2,336 tok/s.
+| Clock state | Copy | Reasoning |
+| --- | ---: | ---: |
+| Warmed or high-performance driver setting | 280.6 | 257.8 |
+| Idle power state | 237 | 214 |
+
+A short warm-up or the driver's high-performance clock setting restores the
+10 to 18 % loss.
+
+| Setting | Copy | Code guide | Reasoning |
+| --- | ---: | ---: | ---: |
+| Two-draft default | 284 | 252 | 253 |
+| Solo XTX profile (12 columns, three drafts) | 278 | 252 | 246 |
+
+The solo profile is disabled by default on Windows (see
+[Windows](setup.md#windows)). `AMD_ENGINE_NO_WMMA=1` prefilled 1,307 tokens at
+306 tok/s against 1,590 tok/s cooperative.
+
+Decode follows draft acceptance. Over reasoning, code guide and copy, the 128K
+row accepted 66 % / 69 % / 76 % and the 256K row 66 % / 82 % / 70 %. The
+tiered ring changes attention numerics enough that temperature-1 answers can
+differ from the 128K route.
+
+| Q8 prefill path | KL mean | KL worst | Top-1 | Prefill tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Pair kernels disabled (Windows default) | 5.23e-3 | 9.53e-2 | 127/128 | 2,336 |
+| `PF_ATTN_PAIR=1` | 1.56e-1 | 1.77 | 115/128 | 636 |
+
+The parity rows compare a 2,624-token Q8 prefill against the step path. The
+paired kernels are disabled by default on Windows (see
+[Windows](setup.md#windows)).
 
 ## Long-context expert placement
 
