@@ -25,6 +25,11 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The user's home directory: `HOME` on Unix, `USERPROFILE` on Windows.
+fn home() -> Option<PathBuf> {
+    env_path("HOME").or_else(|| env_path("USERPROFILE"))
+}
+
 /// Portable XTX bundles must never search or disclose the builder's checkout.
 /// Cargo tracks changes to option_env! when switching between build modes.
 pub fn build_checkout() -> Option<&'static Path> {
@@ -36,7 +41,7 @@ pub fn build_checkout() -> Option<&'static Path> {
 
 /// Dedicated model directories, in search order. Downloads is a fallback for known filenames only.
 pub fn model_dirs() -> Vec<PathBuf> {
-    let home = env_path("HOME");
+    let home = home();
     let mut dirs = vec![PathBuf::from("models")];
     // Cargo runs each test in its crate directory. Keep an explicit cwd-local
     // model first, then try the same checkout fallback as the benchmark prompts.
@@ -55,7 +60,7 @@ pub fn model_dirs() -> Vec<PathBuf> {
 
 fn data_dirs() -> Vec<PathBuf> {
     let mut dirs = model_dirs();
-    dirs.extend(env_path("HOME").map(|h| h.join("Downloads")));
+    dirs.extend(home().map(|h| h.join("Downloads")));
     dirs
 }
 
@@ -165,9 +170,7 @@ pub fn dflash(name: &str) -> Option<PathBuf> {
 /// `~/llama.cpp-qwen4/build-ref`. Those tests skip when it is absent.
 pub fn reference_build() -> PathBuf {
     env_path("AMD_ENGINE_LLAMA_REF").unwrap_or_else(|| {
-        env_path("HOME")
-            .unwrap_or_default()
-            .join("llama.cpp-qwen4/build-ref")
+        home().unwrap_or_default().join("llama.cpp-qwen4/build-ref")
     })
 }
 
