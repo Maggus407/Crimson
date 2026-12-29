@@ -84,7 +84,8 @@ tokens at 306 tok/s (cooperative 1,590 tok/s).
 Two Windows differences are built in. The host n-gram table is pinned with `VirtualLock` after
 load; without it the mapped table pages were evicted and every new token cost 0.7 to 2.7 ms of
 disk faults per round. The solo XTX profile (12-column verifier, three drafts) stays off unless
-`CRIMSON_W12=1`; the two-draft default measured 8 to 20 % faster.
+`CRIMSON_W12=1`; with the table pinned it measured 278 / 252 / 246 tok/s against the two-draft
+default's 284 / 252 / 253 on copy, long and reason.
 
 Vision fits only with more headroom: at `--ctx 131072` or `--ctx 65536` (F16 KV) the image
 request fails the budget (`heap Bar: need 0.250 GiB`). `--ctx 65536 --kv q8` loads all 847 MiB of
