@@ -66,7 +66,7 @@ exclude model loading. They can differ when a request includes reasoning.
 
 ## Windows 11
 
-The native Windows 11 server uses the AMD proprietary Vulkan driver with
+On Windows 11, `crimson-server.exe` uses the AMD proprietary Vulkan driver with
 cooperative-matrix prefill instead of Mesa RADV. On one RX 7900 XTX (eGPU,
 PCIe 4.0 x4), driver 26.12.1, `--ctx 131072`, the README protocol
 (`copy,long,reason`, five cold seeds) measured decode 280 / 251 / 253 tok/s
